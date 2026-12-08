@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Next.js
+.next/
+out/
+
+# Environment
+.env
+.env*.local
+
+# Testing & logs
+coverage/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
