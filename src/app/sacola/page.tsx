@@ -1,6 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Minus, Plus } from 'iconoir-react';
 import { useEamoda } from '@/components/providers/EamodaProvider';
@@ -20,18 +21,23 @@ import {
   inferViaductZone,
 } from '@/domain/policies/freightPolicy';
 import { formatBRL } from '@/domain/value-objects/money';
-import type { CheckoutChannel, DeliveryType, ViaductZone } from '@/domain/entities/types';
+import type {
+  CheckoutChannel,
+  DeliveryType,
+  Order,
+  OrderItem,
+  ViaductZone,
+} from '@/domain/entities/types';
 
 export default function SacolaPage() {
   const router = useRouter();
   const {
     state,
-    app,
     activeUser,
     cart,
     updateCartQuantity,
     clearCart,
-    runAction,
+    dispatchAction,
   } = useEamoda();
 
   const store = useMemo(
@@ -44,13 +50,18 @@ export default function SacolaPage() {
   const [zonaViaduto, setZonaViaduto] = useState<Exclude<ViaductZone, 'NENHUMA'>>(() =>
     store ? inferViaductZone(store.referenciaViaduto, 'LADO_CENTRO') : 'DENTRO_7'
   );
-  const [clienteNome, setClienteNome] = useState(activeUser.nome);
-  const [clienteWhatsapp, setClienteWhatsapp] = useState(activeUser.telefoneWhatsapp);
+  const [clienteNome, setClienteNome] = useState(activeUser?.nome ?? '');
+  const [clienteWhatsapp, setClienteWhatsapp] = useState(
+    activeUser?.telefoneWhatsapp ?? ''
+  );
   const [enderecoEntrega, setEnderecoEntrega] = useState('Rua Dr. João Primênio, 220');
   const [canalCheckout, setCanalCheckout] = useState<CheckoutChannel>('WHATSAPP');
   const [paymentMethod, setPaymentMethod] = useState<'PIX' | 'CARTAO'>('PIX');
+  const [aceiteTermos, setAceiteTermos] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [completedWhatsapp, setCompletedWhatsapp] = useState<{
     codigo: string;
+    trackingToken: string;
     whatsappUrl: string;
     whatsappMessage: string;
   } | null>(null);
@@ -86,18 +97,22 @@ export default function SacolaPage() {
     }
   };
 
-  const handleSubmitCheckout = (e: React.FormEvent) => {
+  const handleSubmitCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!store) return;
+    if (!store || submitting) return;
+    setSubmitting(true);
 
-    const customerActor =
-      activeUser.perfil === 'CLIENTE'
-        ? activeUser
-        : state.users.find((u) => u.perfil === 'CLIENTE') ?? activeUser;
+    const idemKey = `chk_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-    const result = runAction(
-      () =>
-        app.createOrderFromCheckout(customerActor, {
+    try {
+      const result = await dispatchAction<{
+        order: Order;
+        items: OrderItem[];
+        whatsappUrl: string;
+        whatsappMessage: string;
+      }>(
+        'createOrderFromCheckout',
+        {
           lojaId: store.id,
           clienteNome,
           clienteWhatsapp,
@@ -106,28 +121,35 @@ export default function SacolaPage() {
           zonaViaduto: effectiveZone,
           enderecoEntrega: tipoEntrega === 'ENTREGA' ? enderecoEntrega : undefined,
           bairroEntrega: tipoEntrega === 'ENTREGA' ? selectedNeighborhood.nome : undefined,
+          aceiteTermos,
+          idempotencyKey: idemKey,
           itens: detailedItems.map((i) => ({
             produtoId: i.produtoId,
             variacaoId: i.variacaoId,
             quantidade: i.quantidade,
           })),
-        }),
-      canalCheckout === 'ONLINE'
-        ? 'Pagamento aprovado. Pedido enviado para preparo.'
-        : 'Pedido reservado. Envie o resumo no WhatsApp da loja.'
-    );
+        },
+        canalCheckout === 'ONLINE'
+          ? 'Pagamento aprovado. Pedido enviado para preparo.'
+          : 'Pedido reservado. Envie o resumo no WhatsApp da loja.',
+        idemKey
+      );
 
-    if (!result) return;
-    clearCart();
+      if (!result) return;
+      clearCart();
 
-    if (canalCheckout === 'WHATSAPP') {
-      setCompletedWhatsapp({
-        codigo: result.order.codigo,
-        whatsappUrl: result.whatsappUrl,
-        whatsappMessage: result.whatsappMessage,
-      });
-    } else {
-      router.push(`/pedido/${result.order.codigo}`);
+      if (canalCheckout === 'WHATSAPP') {
+        setCompletedWhatsapp({
+          codigo: result.order.codigo,
+          trackingToken: result.order.trackingToken,
+          whatsappUrl: result.whatsappUrl,
+          whatsappMessage: result.whatsappMessage,
+        });
+      } else {
+        router.push(`/pedido/${result.order.codigo}?t=${result.order.trackingToken}`);
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -157,7 +179,11 @@ export default function SacolaPage() {
           >
             Abrir WhatsApp da loja
           </a>
-          <ButtonLink href={`/pedido/${completedWhatsapp.codigo}`} variant="secondary" size="lg">
+          <ButtonLink
+            href={`/pedido/${completedWhatsapp.codigo}?t=${completedWhatsapp.trackingToken}`}
+            variant="secondary"
+            size="lg"
+          >
             Acompanhar pedido
           </ButtonLink>
         </div>
@@ -194,7 +220,8 @@ export default function SacolaPage() {
             <p className="mt-0.5 text-[12px] text-muted">
               {store.referenciaViaduto === 'LADO_CENTRO'
                 ? 'Loja no lado centro'
-                : 'Loja além do viaduto'}
+                : 'Loja além do viaduto'}{' '}
+              · {store.cnpjOuCpf}
             </p>
           </div>
           <button
@@ -418,7 +445,7 @@ export default function SacolaPage() {
               </div>
               <p className="text-[12px] text-muted">
                 {paymentMethod === 'PIX'
-                  ? 'Ao confirmar, o Pix é validado na hora e o pedido entra imediatamente em preparo.'
+                  ? 'Pagamento com split direto para loja e repasse logístico.'
                   : 'Autorização automática com baixa imediata no estoque da loja.'}
               </p>
             </div>
@@ -440,10 +467,39 @@ export default function SacolaPage() {
             </div>
           </div>
 
-          <Button type="submit" variant="primary" size="lg" className="w-full">
-            {canalCheckout === 'WHATSAPP'
-              ? 'Reservar e enviar no WhatsApp'
-              : `Confirmar pagamento — ${formatBRL(totalCentavos)}`}
+          <label className="flex items-start gap-2.5 text-[12px] text-muted">
+            <input
+              type="checkbox"
+              required
+              checked={aceiteTermos}
+              onChange={(e) => setAceiteTermos(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              Li e concordo com os{' '}
+              <Link href="/termos" className="text-ivory underline underline-offset-4">
+                Termos de Uso
+              </Link>{' '}
+              e a{' '}
+              <Link href="/privacidade" className="text-ivory underline underline-offset-4">
+                Política de Privacidade (LGPD)
+              </Link>
+              .
+            </span>
+          </label>
+
+          <Button
+            type="submit"
+            variant="primary"
+            size="lg"
+            className="w-full"
+            disabled={submitting}
+          >
+            {submitting
+              ? 'Processando...'
+              : canalCheckout === 'WHATSAPP'
+                ? 'Reservar e enviar no WhatsApp'
+                : `Confirmar pagamento — ${formatBRL(totalCentavos)}`}
           </Button>
         </section>
       </div>

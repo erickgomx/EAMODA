@@ -66,6 +66,8 @@ export interface User {
   id: string;
   nome: string;
   telefoneWhatsapp: string;
+  email?: string;
+  passwordHash?: string;
   perfil: UserRole;
   statusConta: AccountStatus;
   criadoEm: string;
@@ -87,6 +89,8 @@ export interface Store {
   usuarioGestorId: string;
   slug: string;
   nomeFantasia: string;
+  razaoSocial: string;
+  cnpjOuCpf: string;
   categoriaPrincipal: string;
   endereco: string;
   bairro: string;
@@ -172,7 +176,8 @@ export type StockMovementReason =
   | 'EXPIRACAO_RESERVA'
   | 'VENDA_ONLINE'
   | 'CANCELAMENTO_PEDIDO'
-  | 'CADASTRO_INICIAL';
+  | 'CADASTRO_INICIAL'
+  | 'TROCA_TAMANHO';
 
 export interface StockMovement {
   id: string;
@@ -192,6 +197,9 @@ export interface Mototaxi {
   telefoneWhatsapp: string;
   veiculoModelo: string;
   placaOuIdentificacao: string;
+  cnhNumero: string;
+  crlvIdentificacao: string;
+  meiCnpj?: string;
   chavePix: string;
   statusAprovacao: ApprovalStatus;
   motivoRevisao?: string;
@@ -202,6 +210,8 @@ export interface Mototaxi {
 export interface Order {
   id: string;
   codigo: string;
+  trackingToken: string;
+  deliveryPin?: string;
   lojaId: string;
   clienteNome: string;
   clienteWhatsapp: string;
@@ -215,6 +225,8 @@ export interface Order {
   valorFreteCentavos: number;
   valorTotalCentavos: number;
   statusPedido: OrderStatus;
+  aceiteTermosEm?: string;
+  idempotencyKey?: string;
   version: number;
   criadoEm: string;
 }
@@ -245,6 +257,52 @@ export interface DeliveryRide {
   aceitaEm?: string;
   coletadaEm?: string;
   entregueEm?: string;
+}
+
+export interface PaymentTransaction {
+  id: string;
+  pedidoId: string;
+  lojaId: string;
+  gateway: 'SANDBOX' | 'ASAAS';
+  externalId: string;
+  status: 'PENDENTE' | 'PAGO' | 'ESTORNADO' | 'FALHOU';
+  valorTotalCentavos: number;
+  splitLojaCentavos: number;
+  splitFreteCentavos: number;
+  idempotencyKey: string;
+  criadoEm: string;
+  pagoEm?: string;
+}
+
+export interface CourierPayout {
+  id: string;
+  corridaId: string;
+  pedidoId: string;
+  mototaxiId: string;
+  valorCentavos: number;
+  chavePixSnapshot: string;
+  status: 'PENDENTE' | 'PAGO';
+  comprovanteRef?: string;
+  criadoEm: string;
+  pagoEm?: string;
+}
+
+export interface LgpdConsent {
+  id: string;
+  usuarioId?: string;
+  identificador: string;
+  tipo: 'CHECKOUT' | 'LOJA' | 'MOTOTAXI';
+  versaoTermos: string;
+  aceitoEm: string;
+}
+
+export interface AuditLog {
+  id: string;
+  atorUsuarioId: string;
+  acao: string;
+  alvoId?: string;
+  detalhes?: string;
+  criadoEm: string;
 }
 
 export interface PlatformConfig {
@@ -278,5 +336,9 @@ export interface EamodaDatabase {
   orders: Order[];
   orderItems: OrderItem[];
   deliveryRides: DeliveryRide[];
+  paymentTransactions: PaymentTransaction[];
+  courierPayouts: CourierPayout[];
+  lgpdConsents: LgpdConsent[];
+  auditLogs: AuditLog[];
   config: PlatformConfig;
 }

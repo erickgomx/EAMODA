@@ -3,6 +3,7 @@ import '@fontsource-variable/bodoni-moda';
 import '@fontsource-variable/hanken-grotesk';
 import './globals.css';
 import { EamodaProvider } from '@/components/providers/EamodaProvider';
+import { SwRegistrar } from '@/components/providers/SwRegistrar';
 import { AppShell } from '@/components/layout/AppShell';
 
 export const metadata: Metadata = {
@@ -26,6 +27,7 @@ export default function RootLayout({
   return (
     <html lang="pt-BR">
       <body className="min-h-screen bg-ink text-ivory font-sans antialiased selection:bg-accent selection:text-white">
+        <SwRegistrar />
         <EamodaProvider>
           <AppShell>{children}</AppShell>
         </EamodaProvider>

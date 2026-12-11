@@ -57,7 +57,7 @@ export function EditorialMediaPlayer({ media, title }: EditorialMediaPlayerProps
   return (
     <div className="relative aspect-[3/4] w-full overflow-hidden bg-surface">
       <img
-        src={media.posterUrl ?? '/media/vestido-linho-champagne.jpg'}
+        src={media.posterUrl ?? '/media/vestido-linho-champagne.webp'}
         alt={`${title} — Vídeo`}
         className={`h-full w-full object-cover transition-transform duration-700 ${
           playingReel ? 'animate-slow-zoom' : ''

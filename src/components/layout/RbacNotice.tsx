@@ -18,7 +18,7 @@ export function RbacNotice({
   suggestedUserId,
   suggestedLabel,
 }: RbacNoticeProps) {
-  const { activeUser, setActiveUserId } = useEamoda();
+  const { activeUser, demoSwitcherEnabled, setActiveUserId } = useEamoda();
 
   return (
     <div className="mx-auto max-w-lg border border-line bg-surface p-8">
@@ -28,16 +28,22 @@ export function RbacNotice({
       </h1>
       <p className="mt-3 text-sm leading-relaxed text-muted">{description}</p>
       <p className="mt-3 text-[12px] text-muted">
-        Sessão atual: {activeUser.nome} ({activeUser.perfil})
+        Sessão atual: {activeUser ? `${activeUser.nome} (${activeUser.perfil})` : 'Visitante'}
       </p>
 
       <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-        <Button
-          variant="primary"
-          onClick={() => setActiveUserId(suggestedUserId)}
-        >
-          Entrar como {suggestedLabel}
-        </Button>
+        {demoSwitcherEnabled ? (
+          <Button
+            variant="primary"
+            onClick={() => void setActiveUserId(suggestedUserId)}
+          >
+            Entrar como {suggestedLabel}
+          </Button>
+        ) : (
+          <ButtonLink href="/entrar" variant="primary">
+            Fazer login
+          </ButtonLink>
+        )}
         <ButtonLink href="/" variant="secondary">
           Voltar à vitrine
         </ButtonLink>

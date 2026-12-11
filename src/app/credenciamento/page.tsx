@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import Link from 'next/link';
 import { useEamoda } from '@/components/providers/EamodaProvider';
 import {
   Button,
@@ -12,16 +13,18 @@ import {
   Select,
 } from '@/components/ui/primitives';
 import { formatBRL } from '@/domain/value-objects/money';
-import type { ViaductSide } from '@/domain/entities/types';
+import type { Mototaxi, Store, ViaductSide } from '@/domain/entities/types';
 
 export default function CredenciamentoPage() {
-  const { state, app, runAction } = useEamoda();
+  const { state, dispatchAction } = useEamoda();
   const [tab, setTab] = useState<'LOJA' | 'MOTOTAXI'>('LOJA');
   const [submittedMessage, setSubmittedMessage] = useState<string | null>(null);
 
   // Store form
   const [nomeResponsavel, setNomeResponsavel] = useState('');
   const [nomeFantasia, setNomeFantasia] = useState('');
+  const [razaoSocial, setRazaoSocial] = useState('');
+  const [cnpjOuCpf, setCnpjOuCpf] = useState('');
   const [categoriaPrincipal, setCategoriaPrincipal] = useState('Moda Feminina & Acessórios');
   const [endereco, setEndereco] = useState('');
   const [bairro, setBairro] = useState('Centro');
@@ -29,29 +32,37 @@ export default function CredenciamentoPage() {
   const [whatsappComercial, setWhatsappComercial] = useState('');
   const [referenciasComerciais, setReferenciasComerciais] = useState('');
   const [planoId, setPlanoId] = useState(state.plans[0]?.id ?? 'plan_essencial');
+  const [aceiteLoja, setAceiteLoja] = useState(false);
 
   // Mototaxi form
   const [nomeExibicao, setNomeExibicao] = useState('');
   const [telefoneWhatsapp, setTelefoneWhatsapp] = useState('');
   const [veiculoModelo, setVeiculoModelo] = useState('');
   const [placaOuIdentificacao, setPlacaOuIdentificacao] = useState('');
+  const [cnhNumero, setCnhNumero] = useState('');
+  const [crlvIdentificacao, setCrlvIdentificacao] = useState('');
+  const [meiCnpj, setMeiCnpj] = useState('');
   const [chavePix, setChavePix] = useState('');
+  const [declaracaoAutonomia, setDeclaracaoAutonomia] = useState(false);
 
-  const handleSubmitStore = (e: React.FormEvent) => {
+  const handleSubmitStore = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = runAction(
-      () =>
-        app.submitStoreApplication({
-          nomeResponsavel,
-          nomeFantasia,
-          categoriaPrincipal,
-          endereco,
-          bairro,
-          referenciaViaduto,
-          whatsappComercial,
-          referenciasComerciais,
-          planoId,
-        }),
+    const res = await dispatchAction<Store>(
+      'submitStoreApplication',
+      {
+        nomeResponsavel,
+        nomeFantasia,
+        razaoSocial,
+        cnpjOuCpf,
+        categoriaPrincipal,
+        endereco,
+        bairro,
+        referenciaViaduto,
+        whatsappComercial,
+        referenciasComerciais,
+        planoId,
+        aceiteTermos: aceiteLoja,
+      },
       'Solicitação de credenciamento enviada.'
     );
     if (res) {
@@ -60,23 +71,30 @@ export default function CredenciamentoPage() {
       );
       setNomeResponsavel('');
       setNomeFantasia('');
+      setRazaoSocial('');
+      setCnpjOuCpf('');
       setEndereco('');
       setWhatsappComercial('');
       setReferenciasComerciais('');
+      setAceiteLoja(false);
     }
   };
 
-  const handleSubmitMototaxi = (e: React.FormEvent) => {
+  const handleSubmitMototaxi = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = runAction(
-      () =>
-        app.submitMototaxiApplication({
-          nomeExibicao,
-          telefoneWhatsapp,
-          veiculoModelo,
-          placaOuIdentificacao,
-          chavePix,
-        }),
+    const res = await dispatchAction<Mototaxi>(
+      'submitMototaxiApplication',
+      {
+        nomeExibicao,
+        telefoneWhatsapp,
+        veiculoModelo,
+        placaOuIdentificacao,
+        cnhNumero,
+        crlvIdentificacao,
+        meiCnpj: meiCnpj || undefined,
+        chavePix,
+        declaracaoAutonomia,
+      },
       'Solicitação de afiliação enviada.'
     );
     if (res) {
@@ -87,7 +105,11 @@ export default function CredenciamentoPage() {
       setTelefoneWhatsapp('');
       setVeiculoModelo('');
       setPlacaOuIdentificacao('');
+      setCnhNumero('');
+      setCrlvIdentificacao('');
+      setMeiCnpj('');
       setChavePix('');
+      setDeclaracaoAutonomia(false);
     }
   };
 
@@ -149,6 +171,29 @@ export default function CredenciamentoPage() {
                 required
                 value={nomeResponsavel}
                 onChange={(e) => setNomeResponsavel(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <Label>Razão Social (Decreto 7.962/2013)</Label>
+              <Input
+                type="text"
+                required
+                value={razaoSocial}
+                onChange={(e) => setRazaoSocial(e.target.value)}
+                placeholder="Ex.: Boutique Potiguar Ltda"
+              />
+            </div>
+            <div>
+              <Label>CNPJ ou CPF/MEI</Label>
+              <Input
+                type="text"
+                required
+                value={cnpjOuCpf}
+                onChange={(e) => setCnpjOuCpf(e.target.value)}
+                placeholder="00.000.000/0001-00"
               />
             </div>
           </div>
@@ -233,6 +278,27 @@ export default function CredenciamentoPage() {
             />
           </div>
 
+          <label className="flex items-start gap-2.5 text-[12px] text-muted">
+            <input
+              type="checkbox"
+              required
+              checked={aceiteLoja}
+              onChange={(e) => setAceiteLoja(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              Concordo com os{' '}
+              <Link href="/termos" className="text-ivory underline underline-offset-4">
+                Termos de Uso
+              </Link>{' '}
+              (incluindo emissão fiscal e licença de mídia) e com a{' '}
+              <Link href="/privacidade" className="text-ivory underline underline-offset-4">
+                Política de Privacidade (LGPD)
+              </Link>
+              .
+            </span>
+          </label>
+
           <Button type="submit" variant="primary" size="lg" className="w-full">
             Enviar solicitação de loja
           </Button>
@@ -292,6 +358,38 @@ export default function CredenciamentoPage() {
             </div>
           </div>
 
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <Label>CNH (Cat. A)</Label>
+              <Input
+                type="text"
+                required
+                value={cnhNumero}
+                onChange={(e) => setCnhNumero(e.target.value)}
+                placeholder="Nº CNH"
+              />
+            </div>
+            <div>
+              <Label>CRLV / Renavam</Label>
+              <Input
+                type="text"
+                required
+                value={crlvIdentificacao}
+                onChange={(e) => setCrlvIdentificacao(e.target.value)}
+                placeholder="Documento moto"
+              />
+            </div>
+            <div>
+              <Label>CNPJ MEI (opcional)</Label>
+              <Input
+                type="text"
+                value={meiCnpj}
+                onChange={(e) => setMeiCnpj(e.target.value)}
+                placeholder="00.000.000/0001-00"
+              />
+            </div>
+          </div>
+
           <div>
             <Label>Chave Pix para repasses</Label>
             <Input
@@ -302,6 +400,27 @@ export default function CredenciamentoPage() {
               placeholder="CPF, telefone ou e-mail Pix"
             />
           </div>
+
+          <label className="flex items-start gap-2.5 text-[12px] text-muted">
+            <input
+              type="checkbox"
+              required
+              checked={declaracaoAutonomia}
+              onChange={(e) => setDeclaracaoAutonomia(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              Declaro que atuo como entregador autônomo independente, sem exclusividade ou vínculo empregatício, e aceito os{' '}
+              <Link href="/termos" className="text-ivory underline underline-offset-4">
+                Termos de Uso
+              </Link>{' '}
+              e a{' '}
+              <Link href="/privacidade" className="text-ivory underline underline-offset-4">
+                Política de Privacidade (LGPD)
+              </Link>
+              .
+            </span>
+          </label>
 
           <Button type="submit" variant="primary" size="lg" className="w-full">
             Enviar cadastro de mototáxi

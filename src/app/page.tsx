@@ -12,6 +12,7 @@ import {
   Kicker,
   SectionTitle,
   Segmented,
+  Select,
 } from '@/components/ui/primitives';
 import { filterStorefrontProducts } from '@/domain/policies/catalogRankingPolicy';
 import { formatBRL } from '@/domain/value-objects/money';
@@ -28,34 +29,64 @@ const CATEGORIES: Array<{ value: ProductCategory | 'TODAS'; label: string }> = [
 
 const QUICK_SIZES = ['Todos', 'P', 'M', 'G', 'GG', '36', '37', '38', '40', '41', 'Único'];
 
+type SortOrder = 'CURADORIA' | 'MENOR_PRECO' | 'MAIOR_PRECO' | 'RECENTES';
+
 export default function HomePage() {
   const { state } = useEamoda();
   const [query, setQuery] = useState('');
   const [categoria, setCategoria] = useState<ProductCategory | 'TODAS'>('TODAS');
   const [tamanho, setTamanho] = useState('Todos');
   const [onlyCurated, setOnlyCurated] = useState(false);
+  const [hideSoldOut, setHideSoldOut] = useState(false);
+  const [sortOrder, setSortOrder] = useState<SortOrder>('CURADORIA');
 
   const approvedStores = useMemo(
     () => state.stores.filter((s) => s.statusAprovacao === 'APROVADO'),
     [state.stores]
   );
 
-  const products = useMemo(
-    () =>
-      filterStorefrontProducts(
-        state.products,
-        state.variants,
-        state.stores,
-        state.plans,
-        {
-          query,
-          categoria,
-          tamanho,
-          apenasCuradoriaEarec: onlyCurated,
-        }
-      ),
-    [state.products, state.variants, state.stores, state.plans, query, categoria, tamanho, onlyCurated]
-  );
+  const products = useMemo(() => {
+    const base = filterStorefrontProducts(
+      state.products,
+      state.variants,
+      state.stores,
+      state.plans,
+      {
+        query,
+        categoria,
+        tamanho,
+        apenasCuradoriaEarec: onlyCurated,
+      }
+    );
+
+    const filtered = hideSoldOut
+      ? base.filter((p) =>
+          state.variants.some((v) => v.produtoId === p.id && v.estoqueDisponivel > 0)
+        )
+      : base;
+
+    if (sortOrder === 'MENOR_PRECO') {
+      return [...filtered].sort((a, b) => a.precoCentavos - b.precoCentavos);
+    }
+    if (sortOrder === 'MAIOR_PRECO') {
+      return [...filtered].sort((a, b) => b.precoCentavos - a.precoCentavos);
+    }
+    if (sortOrder === 'RECENTES') {
+      return [...filtered].sort((a, b) => b.criadoEm.localeCompare(a.criadoEm));
+    }
+    return filtered;
+  }, [
+    state.products,
+    state.variants,
+    state.stores,
+    state.plans,
+    query,
+    categoria,
+    tamanho,
+    onlyCurated,
+    hideSoldOut,
+    sortOrder,
+  ]);
 
   return (
     <div className="space-y-12">
@@ -86,7 +117,7 @@ export default function HomePage() {
         <div className="md:col-span-5">
           <div className="aspect-[16/10] w-full overflow-hidden bg-surface md:aspect-[4/5]">
             <img
-              src="/media/vestido-linho-champagne.jpg"
+              src="/media/vestido-linho-champagne.webp"
               alt="Editorial EAMODA Goianinha"
               className="h-full w-full object-cover"
             />
@@ -145,8 +176,8 @@ export default function HomePage() {
         <SectionTitle title="Vitrine" meta={`${products.length} peças`} />
 
         <div className="space-y-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="relative flex-1 sm:max-w-md">
+          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            <div className="relative flex-1 md:max-w-md">
               <Search
                 width={16}
                 height={16}
@@ -163,17 +194,43 @@ export default function HomePage() {
               />
             </div>
 
-            <button
-              type="button"
-              onClick={() => setOnlyCurated((v) => !v)}
-              className={`min-h-11 self-start border-b text-[13px] font-medium transition-colors sm:self-auto ${
-                onlyCurated
-                  ? 'border-champagne text-champagne'
-                  : 'border-transparent text-muted hover:text-ivory'
-              }`}
-            >
-              {onlyCurated ? 'Curadoria ativa' : 'Curadoria'}
-            </button>
+            <div className="flex flex-wrap items-center gap-5">
+              <button
+                type="button"
+                onClick={() => setOnlyCurated((v) => !v)}
+                className={`min-h-11 border-b text-[13px] font-medium transition-colors ${
+                  onlyCurated
+                    ? 'border-champagne text-champagne'
+                    : 'border-transparent text-muted hover:text-ivory'
+                }`}
+              >
+                {onlyCurated ? 'Curadoria ativa' : 'Curadoria'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setHideSoldOut((v) => !v)}
+                className={`min-h-11 border-b text-[13px] font-medium transition-colors ${
+                  hideSoldOut
+                    ? 'border-ivory text-ivory'
+                    : 'border-transparent text-muted hover:text-ivory'
+                }`}
+              >
+                {hideSoldOut ? 'Ocultando esgotados' : 'Ocultar esgotados'}
+              </button>
+
+              <Select
+                aria-label="Ordenar vitrine"
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value as SortOrder)}
+                className="w-44"
+              >
+                <option value="CURADORIA">Ordenar: Curadoria</option>
+                <option value="MENOR_PRECO">Menor preço</option>
+                <option value="MAIOR_PRECO">Maior preço</option>
+                <option value="RECENTES">Mais recentes</option>
+              </Select>
+            </div>
           </div>
 
           <Segmented
@@ -216,6 +273,7 @@ export default function HomePage() {
                 setCategoria('TODAS');
                 setTamanho('Todos');
                 setOnlyCurated(false);
+                setHideSoldOut(false);
               }}
             >
               Limpar filtros

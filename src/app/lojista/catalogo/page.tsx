@@ -1,6 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
+import { Xmark } from 'iconoir-react';
 import { useEamoda } from '@/components/providers/EamodaProvider';
 import { RbacNotice } from '@/components/layout/RbacNotice';
 import { MerchantNav } from '@/components/merchant/MerchantNav';
@@ -16,13 +17,13 @@ import {
 } from '@/components/ui/primitives';
 import { MEDIA_STATUS_META } from '@/domain/state-machines/mediaCurationMachine';
 import { formatBRL } from '@/domain/value-objects/money';
-import type { MediaType, ProductCategory } from '@/domain/entities/types';
+import type { MediaType, Product, ProductCategory } from '@/domain/entities/types';
 
 export default function LojistaCatalogoPage() {
-  const { state, app, activeUser, activeStoreId, notify, runAction } = useEamoda();
+  const { state, activeUser, activeStoreId, dispatchAction, uploadMedia } = useEamoda();
 
   const isAllowed =
-    activeUser.perfil === 'LOJISTA_GESTOR' || activeUser.perfil === 'VENDEDOR_BALCAO';
+    activeUser?.perfil === 'LOJISTA_GESTOR' || activeUser?.perfil === 'VENDEDOR_BALCAO';
 
   const store = useMemo(
     () => (activeStoreId ? state.stores.find((s) => s.id === activeStoreId) : undefined),
@@ -34,14 +35,27 @@ export default function LojistaCatalogoPage() {
   const [precoReais, setPrecoReais] = useState('189.90');
   const [descricao, setDescricao] = useState('');
   const [observacaoCuradoria, setObservacaoCuradoria] = useState('');
-  const [mediaUrl, setMediaUrl] = useState('/media/vestido-linho-champagne.jpg');
+  const [mediaUrl, setMediaUrl] = useState('/media/vestido-linho-champagne.webp');
   const [mediaTipo, setMediaTipo] = useState<MediaType>('FOTO');
+  const [uploading, setUploading] = useState(false);
   const [variacoes, setVariacoes] = useState([
     { tamanhoOuNumeracao: 'P', cor: 'Champagne', estoqueDisponivel: 2 },
     { tamanhoOuNumeracao: 'M', cor: 'Champagne', estoqueDisponivel: 3 },
   ]);
 
-  if (!isAllowed || !store) {
+  // Edit product modal state
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editPriceReais, setEditPriceReais] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+
+  // Add variant modal state
+  const [addingVariantFor, setAddingVariantFor] = useState<Product | null>(null);
+  const [newSize, setNewSize] = useState('G');
+  const [newColor, setNewColor] = useState('Preto');
+  const [newStock, setNewStock] = useState(2);
+
+  if (!isAllowed || !store || !activeUser) {
     return (
       <RbacNotice
         title="Catálogo da loja"
@@ -55,59 +69,39 @@ export default function LojistaCatalogoPage() {
   const canManageCatalog = activeUser.perfil === 'LOJISTA_GESTOR';
   const storeProducts = state.products.filter((p) => p.lojaId === store.id);
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    const maxBytes = 8 * 1024 * 1024;
-    if (file.size > maxBytes) {
-      notify({
-        tone: 'error',
-        title: 'Arquivo muito grande',
-        description: 'Limite máximo de 8MB para manter fluidez no 4G.',
-      });
-      return;
+    setUploading(true);
+    try {
+      const uploaded = await uploadMedia(file);
+      if (uploaded) {
+        setMediaTipo(uploaded.tipo);
+        setMediaUrl(uploaded.url);
+      }
+    } finally {
+      setUploading(false);
     }
-
-    const isVideo = file.type.startsWith('video/');
-    const isImage = file.type.startsWith('image/');
-    if (!isVideo && !isImage) {
-      notify({
-        tone: 'error',
-        title: 'Formato inválido',
-        description: 'Envie imagem (JPG/PNG/WEBP) ou vídeo curto (MP4/WEBM).',
-      });
-      return;
-    }
-
-    const objectUrl = URL.createObjectURL(file);
-    setMediaTipo(isVideo ? 'VIDEO' : 'FOTO');
-    setMediaUrl(objectUrl);
-    notify({
-      tone: 'success',
-      title: isVideo ? 'Vídeo provisório anexado' : 'Foto provisória anexada',
-      description: 'Mídia pronta para enviar com sinalização de curadoria.',
-    });
   };
 
-  const handleCreateProduct = (e: React.FormEvent) => {
+  const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     const numericPrice = Number(precoReais.replace(',', '.'));
     const precoCentavos = Math.round((Number.isFinite(numericPrice) ? numericPrice : 0) * 100);
 
-    const created = runAction(
-      () =>
-        app.createProductDraft(activeUser, {
-          lojaId: store.id,
-          categoria,
-          titulo,
-          descricao,
-          precoCentavos,
-          observacaoCuradoria:
-            observacaoCuradoria || 'Aguardando captação audiovisual na próxima pauta.',
-          variacoes,
-          midias: [{ tipo: mediaTipo, url: mediaUrl }],
-        }),
+    const created = await dispatchAction(
+      'createProductDraft',
+      {
+        lojaId: store.id,
+        categoria,
+        titulo,
+        descricao,
+        precoCentavos,
+        observacaoCuradoria:
+          observacaoCuradoria || 'Aguardando captação audiovisual na próxima pauta.',
+        variacoes,
+        midias: [{ tipo: mediaTipo, url: mediaUrl }],
+      },
       state.config.permitirPublicacaoPreviaImediata
         ? 'Peça publicada como Prévia da loja e enviada para pauta de curadoria.'
         : 'Peça enviada para fila de revisão.'
@@ -117,6 +111,45 @@ export default function LojistaCatalogoPage() {
       setTitulo('');
       setDescricao('');
       setObservacaoCuradoria('');
+    }
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingProduct) return;
+    const numericPrice = Number(editPriceReais.replace(',', '.'));
+    const precoCentavos = Math.round((Number.isFinite(numericPrice) ? numericPrice : 0) * 100);
+
+    const res = await dispatchAction(
+      'updateProduct',
+      {
+        produtoId: editingProduct.id,
+        titulo: editTitle,
+        descricao: editDesc,
+        precoCentavos,
+      },
+      'Peça atualizada.'
+    );
+    if (res) {
+      setEditingProduct(null);
+    }
+  };
+
+  const handleAddVariant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addingVariantFor) return;
+    const res = await dispatchAction(
+      'addProductVariant',
+      {
+        produtoId: addingVariantFor.id,
+        tamanhoOuNumeracao: newSize,
+        cor: newColor,
+        estoqueDisponivel: newStock,
+      },
+      'Variação adicionada à grade.'
+    );
+    if (res) {
+      setAddingVariantFor(null);
     }
   };
 
@@ -202,12 +235,13 @@ export default function LojistaCatalogoPage() {
 
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <Label>Foto ou vídeo provisório</Label>
+              <Label>Foto ou vídeo provisório (otimizado no servidor)</Label>
               <label className="flex min-h-11 cursor-pointer items-center justify-center border border-dashed border-line px-3 text-[13px] text-ivory transition-colors hover:border-ivory/60">
-                Selecionar foto ou vídeo
+                {uploading ? 'Enviando...' : 'Selecionar foto ou vídeo'}
                 <input
                   type="file"
                   accept="image/*,video/*"
+                  disabled={uploading}
                   onChange={handleFileUpload}
                   className="sr-only"
                 />
@@ -297,13 +331,13 @@ export default function LojistaCatalogoPage() {
             ))}
           </div>
 
-          <Button type="submit" variant="primary" size="lg" className="w-full">
+          <Button type="submit" variant="primary" size="lg" className="w-full" disabled={uploading}>
             Enviar peça ao catálogo
           </Button>
         </form>
       ) : (
         <div className="border border-line bg-surface p-4 text-[13px] text-muted">
-          O perfil <span className="text-ivory">Vendedor de Balcão</span> consulta o status abaixo, mas apenas o <span className="text-ivory">Lojista Gestor</span> publica novas peças.
+          O perfil <span className="text-ivory">Vendedor de Balcão</span> consulta o status abaixo, mas apenas o <span className="text-ivory">Lojista Gestor</span> publica ou edita peças.
         </div>
       )}
 
@@ -317,45 +351,198 @@ export default function LojistaCatalogoPage() {
             const meta = MEDIA_STATUS_META[p.statusMidia];
 
             return (
-              <div key={p.id} className="flex gap-4 py-4">
-                <img
-                  src={
-                    media.find((m) => m.tipo === 'FOTO')?.url ??
-                    '/media/vestido-linho-champagne.jpg'
-                  }
-                  alt={p.titulo}
-                  className="h-24 w-20 shrink-0 object-cover bg-surface"
-                />
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <StatusText
-                      tone={
-                        p.statusMidia === 'CURADORIA_EAREC'
-                          ? 'champagne'
-                          : p.statusMidia === 'REJEITADA_AJUSTE'
-                            ? 'red'
-                            : 'amber'
+              <div key={p.id} className="space-y-3 py-5">
+                <div className="flex gap-4">
+                  <img
+                    src={
+                      media.find((m) => m.tipo === 'FOTO')?.url ??
+                      '/media/vestido-linho-champagne.webp'
+                    }
+                    alt={p.titulo}
+                    className="h-24 w-20 shrink-0 object-cover bg-surface"
+                  />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <StatusText
+                        tone={
+                          p.statusMidia === 'CURADORIA_EAREC'
+                            ? 'champagne'
+                            : p.statusMidia === 'REJEITADA_AJUSTE'
+                              ? 'red'
+                              : 'amber'
+                        }
+                      >
+                        {meta.shortLabel}
+                      </StatusText>
+                      {!p.ativo && <StatusText tone="neutral">Pausada</StatusText>}
+                      {hasVideo && <span className="text-[11px] text-muted">Vídeo</span>}
+                    </div>
+                    <p className="truncate text-sm font-medium text-ivory">{p.titulo}</p>
+                    <p className="text-sm text-ivory tabular-nums">
+                      {formatBRL(p.precoCentavos)}
+                    </p>
+                    {p.observacaoCuradoria && (
+                      <p className="line-clamp-2 text-[12px] text-muted">
+                        {p.observacaoCuradoria}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {canManageCatalog && (
+                  <div className="flex flex-wrap gap-3">
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setEditingProduct(p);
+                        setEditTitle(p.titulo);
+                        setEditPriceReais((p.precoCentavos / 100).toFixed(2));
+                        setEditDesc(p.descricao);
+                      }}
+                    >
+                      Editar peça
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setAddingVariantFor(p);
+                        setNewSize('G');
+                        setNewColor('Preto');
+                        setNewStock(2);
+                      }}
+                    >
+                      + Variação
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      onClick={() =>
+                        void dispatchAction(
+                          'updateProduct',
+                          { produtoId: p.id, ativo: !p.ativo },
+                          p.ativo ? 'Peça pausada na vitrine.' : 'Peça reativada na vitrine.'
+                        )
                       }
                     >
-                      {meta.shortLabel}
-                    </StatusText>
-                    {hasVideo && <span className="text-[11px] text-muted">Vídeo</span>}
+                      {p.ativo ? 'Pausar na vitrine' : 'Reativar na vitrine'}
+                    </Button>
                   </div>
-                  <p className="truncate text-sm font-medium text-ivory">{p.titulo}</p>
-                  <p className="text-sm text-ivory tabular-nums">
-                    {formatBRL(p.precoCentavos)}
-                  </p>
-                  {p.observacaoCuradoria && (
-                    <p className="line-clamp-2 text-[12px] text-muted">
-                      {p.observacaoCuradoria}
-                    </p>
-                  )}
-                </div>
+                )}
               </div>
             );
           })}
         </div>
       </section>
+
+      {/* Edit Product Modal */}
+      {editingProduct && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 sm:items-center">
+          <form
+            onSubmit={handleSaveEdit}
+            className="w-full max-w-md space-y-4 border border-line bg-surface p-6"
+          >
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h2 className="font-serif text-xl font-normal text-ivory">Editar peça</h2>
+              <button
+                type="button"
+                onClick={() => setEditingProduct(null)}
+                className="p-1 text-muted hover:text-ivory"
+                aria-label="Fechar"
+              >
+                <Xmark width={18} height={18} strokeWidth={1.3} />
+              </button>
+            </div>
+            <div>
+              <Label>Título</Label>
+              <Input
+                type="text"
+                required
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+              />
+            </div>
+            <div>
+              <Label>Preço (R$)</Label>
+              <Input
+                type="text"
+                required
+                value={editPriceReais}
+                onChange={(e) => setEditPriceReais(e.target.value)}
+                className="tabular-nums"
+              />
+            </div>
+            <div>
+              <Label>Descrição</Label>
+              <Textarea
+                rows={3}
+                required
+                value={editDesc}
+                onChange={(e) => setEditDesc(e.target.value)}
+              />
+            </div>
+            <Button type="submit" variant="primary" size="lg" className="w-full">
+              Salvar alterações
+            </Button>
+          </form>
+        </div>
+      )}
+
+      {/* Add Variant Modal */}
+      {addingVariantFor && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 sm:items-center">
+          <form
+            onSubmit={handleAddVariant}
+            className="w-full max-w-md space-y-4 border border-line bg-surface p-6"
+          >
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h2 className="font-serif text-xl font-normal text-ivory">
+                Nova variação
+              </h2>
+              <button
+                type="button"
+                onClick={() => setAddingVariantFor(null)}
+                className="p-1 text-muted hover:text-ivory"
+                aria-label="Fechar"
+              >
+                <Xmark width={18} height={18} strokeWidth={1.3} />
+              </button>
+            </div>
+            <p className="text-[12px] text-muted">{addingVariantFor.titulo}</p>
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <Label>Tamanho</Label>
+                <Input
+                  type="text"
+                  required
+                  value={newSize}
+                  onChange={(e) => setNewSize(e.target.value)}
+                />
+              </div>
+              <div>
+                <Label>Cor</Label>
+                <Input
+                  type="text"
+                  required
+                  value={newColor}
+                  onChange={(e) => setNewColor(e.target.value)}
+                />
+              </div>
+              <div>
+                <Label>Estoque</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={newStock}
+                  onChange={(e) => setNewStock(Number(e.target.value) || 0)}
+                  className="tabular-nums"
+                />
+              </div>
+            </div>
+            <Button type="submit" variant="primary" size="lg" className="w-full">
+              Adicionar à grade
+            </Button>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

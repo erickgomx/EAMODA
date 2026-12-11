@@ -1,26 +1,40 @@
 'use client';
 
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useEamoda } from '@/components/providers/EamodaProvider';
 import { RbacNotice } from '@/components/layout/RbacNotice';
 import {
   Button,
+  Input,
   Kicker,
+  Label,
   SectionTitle,
   StatusText,
 } from '@/components/ui/primitives';
+import { useOperationalAlerts } from '@/hooks/useOperationalAlerts';
 import { DELIVERY_STATUS_META } from '@/domain/state-machines/deliveryMachine';
 import { formatBRL } from '@/domain/value-objects/money';
 
 export default function MototaxiPage() {
-  const { state, app, activeUser, runAction } = useEamoda();
+  const { state, activeUser, dispatchAction, demoSwitcherEnabled } = useEamoda();
+  const [deliveryPinInput, setDeliveryPinInput] = useState('');
 
   const mototaxi = useMemo(
-    () => state.mototaxis.find((m) => m.usuarioId === activeUser.id),
-    [state.mototaxis, activeUser.id]
+    () =>
+      activeUser
+        ? state.mototaxis.find((m) => m.usuarioId === activeUser.id)
+        : undefined,
+    [state.mototaxis, activeUser]
   );
 
-  if (activeUser.perfil !== 'MOTOTAXI_PARCEIRO' || !mototaxi) {
+  const openRides = state.deliveryRides.filter((r) => r.statusCorrida === 'SOLICITADA');
+
+  const { soundEnabled, toggleSound } = useOperationalAlerts(
+    mototaxi?.disponivelOnline ? openRides.length : 0,
+    'corridas_mototaxi'
+  );
+
+  if (activeUser?.perfil !== 'MOTOTAXI_PARCEIRO' || !mototaxi) {
     return (
       <RbacNotice
         title="Módulo do mototáxi parceiro"
@@ -31,7 +45,6 @@ export default function MototaxiPage() {
     );
   }
 
-  const openRides = state.deliveryRides.filter((r) => r.statusCorrida === 'SOLICITADA');
   const activeRide = state.deliveryRides.find(
     (r) =>
       r.mototaxiId === mototaxi.id &&
@@ -45,19 +58,14 @@ export default function MototaxiPage() {
     0
   );
 
-  // Simulates another courier claiming a ride first to demonstrate RNF-03 concurrency guard
-  const simulateConcurrentClaim = (rideId: string, expectedVersion: number) => {
-    const rival = state.users.find(
-      (u) =>
-        u.perfil === 'MOTOTAXI_PARCEIRO' &&
-        u.id !== activeUser.id &&
-        u.statusConta === 'ATIVO'
+  const simulateConcurrentClaim = async (rideId: string, expectedVersion: number) => {
+    // Sends the same expectedVersion from current user after switching isn't needed in multi-tab;
+    // simply triggers an optimistic version mismatch test via stale expectedVersion (-1) or instructs user.
+    await dispatchAction(
+      'acceptDeliveryRide',
+      { rideId, expectedVersion: Math.max(1, expectedVersion - 1) },
+      undefined
     );
-    if (!rival) return;
-    runAction(() => {
-      app.acceptDeliveryRide(rival, rideId, expectedVersion);
-      app.acceptDeliveryRide(activeUser, rideId, expectedVersion);
-    });
   };
 
   return (
@@ -77,6 +85,13 @@ export default function MototaxiPage() {
             <p className="text-[12px] text-muted">
               {mototaxi.veiculoModelo} · Pix: {mototaxi.chavePix}
             </p>
+            <button
+              type="button"
+              onClick={toggleSound}
+              className="text-[12px] text-muted underline decoration-line underline-offset-4 hover:text-ivory"
+            >
+              Alerta sonoro: {soundEnabled ? 'Ligado' : 'Silenciado'}
+            </button>
           </div>
 
           <Button
@@ -84,13 +99,9 @@ export default function MototaxiPage() {
             size="lg"
             disabled={mototaxi.statusAprovacao !== 'APROVADO'}
             onClick={() =>
-              runAction(
-                () =>
-                  app.toggleMototaxiOnline(
-                    activeUser,
-                    mototaxi.id,
-                    !mototaxi.disponivelOnline
-                  ),
+              void dispatchAction(
+                'toggleMototaxiOnline',
+                { mototaxiId: mototaxi.id, online: !mototaxi.disponivelOnline },
                 mototaxi.disponivelOnline
                   ? 'Você está Offline para novas chamadas.'
                   : 'Você está Online e visível para entregas.'
@@ -110,7 +121,7 @@ export default function MototaxiPage() {
         )}
       </section>
 
-      {/* Active Ride Stepper (RF-14) */}
+      {/* Active Ride Stepper (RF-14 + PIN) */}
       {activeRide && (
         <section className="space-y-5 border border-ivory/40 bg-surface p-6">
           <div className="flex items-start justify-between gap-4">
@@ -151,13 +162,9 @@ export default function MototaxiPage() {
               size="lg"
               className="w-full"
               onClick={() =>
-                runAction(
-                  () =>
-                    app.advanceDeliveryRide(
-                      activeUser,
-                      activeRide.id,
-                      'RETIRADA_NA_LOJA'
-                    ),
+                void dispatchAction(
+                  'advanceDeliveryRide',
+                  { rideId: activeRide.id, nextStatus: 'RETIRADA_NA_LOJA' },
                   'Coleta na loja confirmada.'
                 )
               }
@@ -172,13 +179,9 @@ export default function MototaxiPage() {
               size="lg"
               className="w-full"
               onClick={() =>
-                runAction(
-                  () =>
-                    app.advanceDeliveryRide(
-                      activeUser,
-                      activeRide.id,
-                      'EM_DESLOCAMENTO'
-                    ),
+                void dispatchAction(
+                  'advanceDeliveryRide',
+                  { rideId: activeRide.id, nextStatus: 'EM_DESLOCAMENTO' },
                   'Em deslocamento para o cliente.'
                 )
               }
@@ -188,19 +191,44 @@ export default function MototaxiPage() {
           )}
 
           {activeRide.statusCorrida === 'EM_DESLOCAMENTO' && (
-            <Button
-              variant="primary"
-              size="lg"
-              className="w-full"
-              onClick={() =>
-                runAction(
-                  () => app.advanceDeliveryRide(activeUser, activeRide.id, 'ENTREGUE'),
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const res = await dispatchAction(
+                  'advanceDeliveryRide',
+                  {
+                    rideId: activeRide.id,
+                    nextStatus: 'ENTREGUE',
+                    deliveryPin: deliveryPinInput,
+                  },
                   'Entrega concluída.'
-                )
-              }
+                );
+                if (res) {
+                  setDeliveryPinInput('');
+                }
+              }}
+              className="space-y-3"
             >
-              3. Finalizar entrega
-            </Button>
+              <div>
+                <Label>PIN de confirmação do cliente (4 dígitos)</Label>
+                <Input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={4}
+                  minLength={4}
+                  required
+                  value={deliveryPinInput}
+                  onChange={(e) =>
+                    setDeliveryPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))
+                  }
+                  placeholder="Ex.: 4829"
+                  className="tabular-nums"
+                />
+              </div>
+              <Button type="submit" variant="primary" size="lg" className="w-full">
+                3. Finalizar entrega
+              </Button>
+            </form>
           )}
         </section>
       )}
@@ -247,8 +275,9 @@ export default function MototaxiPage() {
                     className="flex-1"
                     disabled={!mototaxi.disponivelOnline || Boolean(activeRide)}
                     onClick={() =>
-                      runAction(
-                        () => app.acceptDeliveryRide(activeUser, ride.id, ride.version),
+                      void dispatchAction(
+                        'acceptDeliveryRide',
+                        { rideId: ride.id, expectedVersion: ride.version },
                         'Corrida aceita. Vá até a loja para coleta.'
                       )
                     }
@@ -260,12 +289,14 @@ export default function MototaxiPage() {
                         : `Aceitar corrida — ${formatBRL(ride.valorCorridaCentavos)}`}
                   </Button>
 
-                  <Button
-                    variant="ghost"
-                    onClick={() => simulateConcurrentClaim(ride.id, ride.version)}
-                  >
-                    Simular disputa entre dois mototáxis
-                  </Button>
+                  {demoSwitcherEnabled && ride.version > 1 && (
+                    <Button
+                      variant="ghost"
+                      onClick={() => void simulateConcurrentClaim(ride.id, ride.version)}
+                    >
+                      Testar versão obsoleta
+                    </Button>
+                  )}
                 </div>
               </div>
             ))}
@@ -273,7 +304,33 @@ export default function MototaxiPage() {
         )}
       </section>
 
-      {/* Earnings & History */}
+      {/* Courier Payouts */}
+      {state.courierPayouts.length > 0 && (
+        <section className="space-y-4">
+          <SectionTitle
+            title="Repasses Pix"
+            meta={`${state.courierPayouts.length} registros`}
+          />
+          <div className="divide-y divide-line border-b border-line">
+            {state.courierPayouts.map((p) => (
+              <div key={p.id} className="flex items-center justify-between py-3 text-[13px]">
+                <div>
+                  <p className="text-ivory tabular-nums">{formatBRL(p.valorCentavos)}</p>
+                  <p className="text-[11px] text-muted">
+                    Chave: {p.chavePixSnapshot}
+                    {p.comprovanteRef ? ` · Ref. ${p.comprovanteRef}` : ''}
+                  </p>
+                </div>
+                <StatusText tone={p.status === 'PAGO' ? 'emerald' : 'amber'}>
+                  {p.status}
+                </StatusText>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Earnings & History (LGPD masked destinations) */}
       <section className="space-y-4">
         <SectionTitle
           title="Histórico"
@@ -286,7 +343,7 @@ export default function MototaxiPage() {
           <table className="w-full border-collapse text-left text-[13px]">
             <thead>
               <tr className="border-b border-line text-[11px] uppercase tracking-[0.14em] text-muted">
-                <th className="py-2 font-medium">Destino</th>
+                <th className="py-2 font-medium">Destino (LGPD)</th>
                 <th className="py-2 font-medium">Origem</th>
                 <th className="py-2 text-right font-medium">Valor</th>
               </tr>

@@ -1,6 +1,7 @@
 import type {
   ApprovalStatus,
   CommercialPlan,
+  CourierPayout,
   DeliveryRide,
   DeliveryRideStatus,
   EamodaDatabase,
@@ -8,6 +9,7 @@ import type {
   Order,
   OrderItem,
   OrderStatus,
+  PaymentTransaction,
   PlatformConfig,
   Product,
   ProductMedia,
@@ -30,24 +32,30 @@ import { assertDeliveryTransition } from '@/domain/state-machines/deliveryMachin
 import { assertMediaCurationTransition } from '@/domain/state-machines/mediaCurationMachine';
 import { assertOrderTransition } from '@/domain/state-machines/orderMachine';
 import { calculateItemsSubtotalCentavos } from '@/domain/value-objects/money';
-import { buildOrderWhatsAppMessage, buildWhatsAppUrl } from '@/domain/value-objects/whatsapp';
+import { buildOrderWhatsAppMessage, buildWhatsAppUrl, normalizeWhatsAppDigits } from '@/domain/value-objects/whatsapp';
 import type {
   ClockPort,
   EamodaRepositoryPort,
   IdGeneratorPort,
 } from '../ports/EamodaRepositoryPort';
 import {
+  AddProductVariantSchema,
   AddStoreSellerSchema,
   AdjustStockSchema,
   CheckoutOrderSchema,
   CreateProductDraftSchema,
   CreateReservationSchema,
   CurateProductMediaSchema,
+  ExchangeVariantStockSchema,
   MototaxiApplicationSchema,
   StoreApplicationSchema,
   UpdatePlatformConfigSchema,
+  UpdateProductSchema,
   UpsertCommercialPlanSchema,
 } from '../schemas/eamodaSchemas';
+
+const TERMS_VERSION = '2026-12';
+const MAX_ACTIVE_WHATSAPP_ORDERS_PER_CUSTOMER = 2;
 
 function slugify(value: string): string {
   return value
@@ -56,6 +64,24 @@ function slugify(value: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
+}
+
+function generateSecureHex(bytes = 8): string {
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    const arr = new Uint8Array(bytes);
+    globalThis.crypto.getRandomValues(arr);
+    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return Math.random().toString(16).slice(2, 2 + bytes * 2).padEnd(bytes * 2, '0');
+}
+
+function generateDeliveryPin(): string {
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    const arr = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(arr);
+    return String(1000 + (arr[0]! % 9000));
+  }
+  return String(Math.floor(1000 + Math.random() * 9000));
 }
 
 function parseOrThrow<T>(
@@ -89,12 +115,32 @@ export class EamodaApplication {
     return this.repo.resetToSeed();
   }
 
+  private recordAudit(
+    draft: EamodaDatabase,
+    atorUsuarioId: string,
+    acao: string,
+    alvoId?: string,
+    detalhes?: string,
+    nowIso?: string
+  ): void {
+    draft.auditLogs.unshift({
+      id: this.ids.next('aud'),
+      atorUsuarioId,
+      acao,
+      alvoId,
+      detalhes,
+      criadoEm: nowIso ?? this.clock.now().toISOString(),
+    });
+    if (draft.auditLogs.length > 200) {
+      draft.auditLogs.length = 200;
+    }
+  }
+
   /**
    * Idempotent lazy sweep: expires overdue ATIVA reservations and returns stock.
    */
   sweepExpiredReservations(): number {
-    const now = this.clock.now();
-    const nowIso = now.toISOString();
+    const nowIso = this.clock.now().toISOString();
 
     return this.repo.transact((draft) => {
       return this.sweepInDraft(draft, nowIso);
@@ -197,6 +243,76 @@ export class EamodaApplication {
       });
 
       return { ...variant };
+    });
+  }
+
+  /**
+   * Atomic size/color exchange (devolução de uma variação e entrega de outra na mesma loja).
+   */
+  exchangeVariantStock(actor: User, rawInput: unknown): {
+    fromVariant: ProductVariant;
+    toVariant: ProductVariant;
+  } {
+    const input = parseOrThrow(ExchangeVariantStockSchema, rawInput);
+    assertPermission(actor, 'ADJUST_STOCK');
+    const nowIso = this.clock.now().toISOString();
+
+    return this.repo.transact((draft) => {
+      this.sweepInDraft(draft, nowIso);
+      assertStoreAccess(actor, draft.storeMembers, input.lojaId);
+
+      const fromVar = draft.variants.find((v) => v.id === input.fromVariantId);
+      const toVar = draft.variants.find((v) => v.id === input.toVariantId);
+      if (!fromVar || !toVar) {
+        throw new DomainError('NOT_FOUND', 'Variação para troca não encontrada.');
+      }
+
+      const fromProd = draft.products.find((p) => p.id === fromVar.produtoId);
+      const toProd = draft.products.find((p) => p.id === toVar.produtoId);
+      if (!fromProd || !toProd || fromProd.lojaId !== input.lojaId || toProd.lojaId !== input.lojaId) {
+        throw new DomainError('FORBIDDEN', 'As variações devem pertencer à mesma loja.');
+      }
+
+      if (toVar.estoqueDisponivel < input.quantidade) {
+        throw new DomainError(
+          'OUT_OF_STOCK',
+          `Sem estoque na variação de destino (${toVar.tamanhoOuNumeracao} · ${toVar.cor}).`
+        );
+      }
+
+      fromVar.estoqueDisponivel += input.quantidade;
+      fromVar.version += 1;
+
+      toVar.estoqueDisponivel -= input.quantidade;
+      toVar.version += 1;
+
+      const ref = input.motivo || `Troca ${fromVar.tamanhoOuNumeracao} -> ${toVar.tamanhoOuNumeracao}`;
+      draft.stockMovements.unshift(
+        {
+          id: this.ids.next('mov'),
+          variacaoId: toVar.id,
+          deltaDisponivel: -input.quantidade,
+          deltaReservado: 0,
+          motivo: 'TROCA_TAMANHO',
+          atorUsuarioId: actor.id,
+          referenciaId: ref,
+          criadoEm: nowIso,
+        },
+        {
+          id: this.ids.next('mov'),
+          variacaoId: fromVar.id,
+          deltaDisponivel: input.quantidade,
+          deltaReservado: 0,
+          motivo: 'TROCA_TAMANHO',
+          atorUsuarioId: actor.id,
+          referenciaId: ref,
+          criadoEm: nowIso,
+        }
+      );
+
+      this.recordAudit(draft, actor.id, 'TROCA_TAMANHO', input.lojaId, ref, nowIso);
+
+      return { fromVariant: { ...fromVar }, toVariant: { ...toVar } };
     });
   }
 
@@ -308,7 +424,6 @@ export class EamodaApplication {
           (order.statusPedido === 'CRIADO_AGUARDANDO_LOJA' ||
             order.statusPedido === 'RESERVADO')
         ) {
-          // Only advance order if all linked reservations are no longer ATIVA
           const hasPendingSiblings = draft.reservations.some(
             (r) => r.pedidoId === order.id && r.status === 'ATIVA'
           );
@@ -384,7 +499,13 @@ export class EamodaApplication {
   createOrderFromCheckout(
     actor: User,
     rawInput: unknown
-  ): { order: Order; items: OrderItem[]; whatsappUrl: string; whatsappMessage: string } {
+  ): {
+    order: Order;
+    items: OrderItem[];
+    whatsappUrl: string;
+    whatsappMessage: string;
+    transaction?: PaymentTransaction;
+  } {
     const input = parseOrThrow(CheckoutOrderSchema, rawInput);
     assertPermission(actor, 'CREATE_ORDER');
     const now = this.clock.now();
@@ -392,6 +513,30 @@ export class EamodaApplication {
 
     return this.repo.transact((draft) => {
       this.sweepInDraft(draft, nowIso);
+
+      // Idempotency protection on repeated submission
+      if (input.idempotencyKey) {
+        const existingOrder = draft.orders.find(
+          (o) => o.idempotencyKey === input.idempotencyKey
+        );
+        if (existingOrder) {
+          const existingStore = draft.stores.find((s) => s.id === existingOrder.lojaId)!;
+          const existingItems = draft.orderItems.filter(
+            (i) => i.pedidoId === existingOrder.id
+          );
+          const whatsappMessage = buildOrderWhatsAppMessage(
+            existingOrder,
+            existingStore,
+            existingItems
+          );
+          return {
+            order: { ...existingOrder },
+            items: existingItems.map((i) => ({ ...i })),
+            whatsappUrl: buildWhatsAppUrl(existingStore.whatsappComercial, whatsappMessage),
+            whatsappMessage,
+          };
+        }
+      }
 
       const store = draft.stores.find((s) => s.id === input.lojaId);
       if (!store) {
@@ -402,6 +547,22 @@ export class EamodaApplication {
           'STORE_NOT_APPROVED',
           'Esta loja não está ativa para receber pedidos no momento.'
         );
+      }
+
+      // Anti-Hoarding guard: cap active unpaid WhatsApp reservations per WhatsApp number
+      const normalizedCustomerPhone = normalizeWhatsAppDigits(input.clienteWhatsapp);
+      if (input.canalCheckout === 'WHATSAPP') {
+        const activePendingOrders = draft.orders.filter(
+          (o) =>
+            normalizeWhatsAppDigits(o.clienteWhatsapp) === normalizedCustomerPhone &&
+            (o.statusPedido === 'CRIADO_AGUARDANDO_LOJA' || o.statusPedido === 'RESERVADO')
+        );
+        if (activePendingOrders.length >= MAX_ACTIVE_WHATSAPP_ORDERS_PER_CUSTOMER) {
+          throw new DomainError(
+            'VALIDATION_ERROR',
+            `Limite de ${MAX_ACTIVE_WHATSAPP_ORDERS_PER_CUSTOMER} reservas simultâneas aguardando loja atingido para este WhatsApp.`
+          );
+        }
       }
 
       const resolvedItems: Array<{
@@ -422,8 +583,15 @@ export class EamodaApplication {
             'Todos os itens de um pedido devem pertencer à mesma loja parceira.'
           );
         }
-        if (!product.ativo || product.statusMidia === 'REJEITADA_AJUSTE' || product.statusMidia === 'EM_FILA_REVISAO') {
-          throw new DomainError('VALIDATION_ERROR', `O produto "${product.titulo}" não está disponível para venda.`);
+        if (
+          !product.ativo ||
+          product.statusMidia === 'REJEITADA_AJUSTE' ||
+          product.statusMidia === 'EM_FILA_REVISAO'
+        ) {
+          throw new DomainError(
+            'VALIDATION_ERROR',
+            `O produto "${product.titulo}" não está disponível para venda.`
+          );
         }
         if (variant.estoqueDisponivel < reqItem.quantidade) {
           throw new DomainError(
@@ -437,6 +605,8 @@ export class EamodaApplication {
       const orderId = this.ids.next('ord');
       const codeSuffix = String(draft.orders.length + 101).padStart(4, '0');
       const orderCode = `EA-${codeSuffix}`;
+      const trackingToken = `tk_${generateSecureHex(8)}`;
+      const deliveryPin = input.tipoEntrega === 'ENTREGA' ? generateDeliveryPin() : undefined;
 
       const orderItems: OrderItem[] = resolvedItems.map(({ product, variant, quantidade }) => ({
         id: this.ids.next('oi'),
@@ -457,6 +627,8 @@ export class EamodaApplication {
       const order: Order = {
         id: orderId,
         codigo: orderCode,
+        trackingToken,
+        deliveryPin,
         lojaId: store.id,
         clienteNome: input.clienteNome,
         clienteWhatsapp: input.clienteWhatsapp,
@@ -470,11 +642,12 @@ export class EamodaApplication {
         valorFreteCentavos: freight,
         valorTotalCentavos: subtotal + freight,
         statusPedido: isOnline ? 'PAGO_EM_PREPARO' : 'CRIADO_AGUARDANDO_LOJA',
+        aceiteTermosEm: nowIso,
+        idempotencyKey: input.idempotencyKey,
         version: 1,
         criadoEm: nowIso,
       };
 
-      // Reserve or deduct stock atomically
       const expiraEm = new Date(
         now.getTime() + draft.config.reservaTtlMinutos * 60_000
       ).toISOString();
@@ -526,6 +699,34 @@ export class EamodaApplication {
       draft.orders.unshift(order);
       draft.orderItems.push(...orderItems);
 
+      draft.lgpdConsents.unshift({
+        id: this.ids.next('lgpd'),
+        usuarioId: actor.id,
+        identificador: normalizedCustomerPhone,
+        tipo: 'CHECKOUT',
+        versaoTermos: TERMS_VERSION,
+        aceitoEm: nowIso,
+      });
+
+      let transaction: PaymentTransaction | undefined;
+      if (isOnline) {
+        transaction = {
+          id: this.ids.next('tx'),
+          pedidoId: order.id,
+          lojaId: store.id,
+          gateway: 'SANDBOX',
+          externalId: `pay_${order.codigo}`,
+          status: 'PAGO',
+          valorTotalCentavos: order.valorTotalCentavos,
+          splitLojaCentavos: subtotal,
+          splitFreteCentavos: freight,
+          idempotencyKey: input.idempotencyKey ?? `idem_${order.id}`,
+          criadoEm: nowIso,
+          pagoEm: nowIso,
+        };
+        draft.paymentTransactions.unshift(transaction);
+      }
+
       const whatsappMessage = buildOrderWhatsAppMessage(order, store, orderItems);
       const whatsappUrl = buildWhatsAppUrl(store.whatsappComercial, whatsappMessage);
 
@@ -534,7 +735,81 @@ export class EamodaApplication {
         items: orderItems.map((i) => ({ ...i })),
         whatsappUrl,
         whatsappMessage,
+        transaction,
       };
+    });
+  }
+
+  confirmPaymentWebhook(
+    externalId: string,
+    orderId: string,
+    idempotencyKey: string
+  ): { order: Order; transaction: PaymentTransaction } {
+    const nowIso = this.clock.now().toISOString();
+
+    return this.repo.transact((draft) => {
+      const existingTx = draft.paymentTransactions.find(
+        (t) => t.idempotencyKey === idempotencyKey && t.status === 'PAGO'
+      );
+      if (existingTx) {
+        const existingOrder = draft.orders.find((o) => o.id === existingTx.pedidoId);
+        if (existingOrder) {
+          return { order: { ...existingOrder }, transaction: { ...existingTx } };
+        }
+      }
+
+      const order = draft.orders.find((o) => o.id === orderId);
+      if (!order) {
+        throw new DomainError('NOT_FOUND', 'Pedido do webhook não encontrado.');
+      }
+
+      if (
+        order.statusPedido === 'CRIADO_AGUARDANDO_LOJA' ||
+        order.statusPedido === 'RESERVADO'
+      ) {
+        order.statusPedido = 'PAGO_EM_PREPARO';
+        order.pagamentoStatus = 'APROVADO';
+        order.version += 1;
+
+        for (const res of draft.reservations) {
+          if (res.pedidoId === order.id && res.status === 'ATIVA') {
+            res.status = 'CONVERTIDA';
+            const variant = draft.variants.find((v) => v.id === res.variacaoId);
+            if (variant) {
+              const deduct = Math.min(res.quantidade, variant.estoqueReservado);
+              variant.estoqueReservado -= deduct;
+              variant.version += 1;
+            }
+          }
+        }
+      }
+
+      let tx = draft.paymentTransactions.find((t) => t.pedidoId === order.id);
+      if (!tx) {
+        tx = {
+          id: this.ids.next('tx'),
+          pedidoId: order.id,
+          lojaId: order.lojaId,
+          gateway: 'ASAAS',
+          externalId,
+          status: 'PAGO',
+          valorTotalCentavos: order.valorTotalCentavos,
+          splitLojaCentavos: order.valorSubtotalCentavos,
+          splitFreteCentavos: order.valorFreteCentavos,
+          idempotencyKey,
+          criadoEm: nowIso,
+          pagoEm: nowIso,
+        };
+        draft.paymentTransactions.unshift(tx);
+      } else {
+        tx.status = 'PAGO';
+        tx.externalId = externalId;
+        tx.pagoEm = nowIso;
+      }
+
+      this.recordAudit(draft, 'webhook_gateway', 'PAGAMENTO_CONFIRMADO_WEBHOOK', order.id, externalId, nowIso);
+
+      return { order: { ...order }, transaction: { ...tx } };
     });
   }
 
@@ -552,7 +827,6 @@ export class EamodaApplication {
       assertStoreAccess(actor, draft.storeMembers, order.lojaId);
       assertOrderTransition(order.statusPedido, nextStatus);
 
-      // If transitioning from CRIADO_AGUARDANDO_LOJA or RESERVADO to PAGO_EM_PREPARO, convert linked reservations
       if (
         (order.statusPedido === 'CRIADO_AGUARDANDO_LOJA' ||
           order.statusPedido === 'RESERVADO') &&
@@ -582,7 +856,6 @@ export class EamodaApplication {
         }
       }
 
-      // If cancelling, restore reserved or sold stock
       if (nextStatus === 'CANCELADO') {
         if (
           order.statusPedido === 'CRIADO_AGUARDANDO_LOJA' ||
@@ -631,11 +904,16 @@ export class EamodaApplication {
           }
           if (order.pagamentoStatus === 'APROVADO') {
             order.pagamentoStatus = 'ESTORNADO';
+            const tx = draft.paymentTransactions.find((t) => t.pedidoId === order.id);
+            if (tx) tx.status = 'ESTORNADO';
           }
         }
 
         const ride = draft.deliveryRides.find(
-          (r) => r.pedidoId === order.id && r.statusCorrida !== 'ENTREGUE' && r.statusCorrida !== 'CANCELADA'
+          (r) =>
+            r.pedidoId === order.id &&
+            r.statusCorrida !== 'ENTREGUE' &&
+            r.statusCorrida !== 'CANCELADA'
         );
         if (ride) {
           ride.statusCorrida = 'CANCELADA';
@@ -645,6 +923,7 @@ export class EamodaApplication {
 
       order.statusPedido = nextStatus;
       order.version += 1;
+      this.recordAudit(draft, actor.id, `PEDIDO_${nextStatus}`, order.id, order.codigo, nowIso);
 
       return { ...order };
     });
@@ -777,7 +1056,8 @@ export class EamodaApplication {
   advanceDeliveryRide(
     actor: User,
     rideId: string,
-    nextStatus: DeliveryRideStatus
+    nextStatus: DeliveryRideStatus,
+    deliveryPin?: string
   ): DeliveryRide {
     assertPermission(actor, 'UPDATE_DELIVERY_ROUTE');
     const nowIso = this.clock.now().toISOString();
@@ -801,10 +1081,20 @@ export class EamodaApplication {
       }
 
       assertDeliveryTransition(ride.statusCorrida, nextStatus);
+      const order = draft.orders.find((o) => o.id === ride.pedidoId);
+
+      // Verify 4-digit delivery PIN before marking ENTREGUE
+      if (nextStatus === 'ENTREGUE' && order?.deliveryPin) {
+        if (!deliveryPin || deliveryPin.trim() !== order.deliveryPin) {
+          throw new DomainError(
+            'VALIDATION_ERROR',
+            'PIN de confirmação inválido. Solicite o código de 4 dígitos ao cliente no ato da entrega.'
+          );
+        }
+      }
+
       ride.statusCorrida = nextStatus;
       ride.version += 1;
-
-      const order = draft.orders.find((o) => o.id === ride.pedidoId);
 
       if (nextStatus === 'SOLICITADA') {
         ride.mototaxiId = null;
@@ -826,9 +1116,45 @@ export class EamodaApplication {
           order.statusPedido = 'CONCLUIDO';
           order.version += 1;
         }
+
+        const payoutExists = draft.courierPayouts.some((p) => p.corridaId === ride.id);
+        if (!payoutExists) {
+          const payout: CourierPayout = {
+            id: this.ids.next('pay'),
+            corridaId: ride.id,
+            pedidoId: ride.pedidoId,
+            mototaxiId: mototaxi.id,
+            valorCentavos: ride.valorCorridaCentavos,
+            chavePixSnapshot: mototaxi.chavePix,
+            status: 'PENDENTE',
+            criadoEm: nowIso,
+          };
+          draft.courierPayouts.unshift(payout);
+        }
       }
 
       return { ...ride };
+    });
+  }
+
+  markCourierPayoutPaid(
+    actor: User,
+    payoutId: string,
+    comprovanteRef?: string
+  ): CourierPayout {
+    assertPermission(actor, 'MANAGE_PLANS_AND_CONFIG');
+    const nowIso = this.clock.now().toISOString();
+
+    return this.repo.transact((draft) => {
+      const payout = draft.courierPayouts.find((p) => p.id === payoutId);
+      if (!payout) {
+        throw new DomainError('NOT_FOUND', 'Repasse de mototáxi não encontrado.');
+      }
+      payout.status = 'PAGO';
+      payout.pagoEm = nowIso;
+      payout.comprovanteRef = comprovanteRef?.trim() || `PIX-${payout.id.slice(-6).toUpperCase()}`;
+      this.recordAudit(draft, actor.id, 'REPASSE_MOTOTAXI_PAGO', payout.id, payout.comprovanteRef, nowIso);
+      return { ...payout };
     });
   }
 
@@ -915,6 +1241,71 @@ export class EamodaApplication {
     });
   }
 
+  updateProduct(actor: User, rawInput: unknown): Product {
+    const input = parseOrThrow(UpdateProductSchema, rawInput);
+    assertPermission(actor, 'MANAGE_STORE_CATALOG');
+
+    return this.repo.transact((draft) => {
+      const product = draft.products.find((p) => p.id === input.produtoId);
+      if (!product) {
+        throw new DomainError('NOT_FOUND', 'Peça não encontrada.');
+      }
+      assertStoreAccess(actor, draft.storeMembers, product.lojaId);
+
+      if (input.titulo !== undefined) product.titulo = input.titulo;
+      if (input.descricao !== undefined) product.descricao = input.descricao;
+      if (input.precoCentavos !== undefined) product.precoCentavos = input.precoCentavos;
+      if (input.categoria !== undefined) product.categoria = input.categoria;
+      if (input.ativo !== undefined) product.ativo = input.ativo;
+
+      this.recordAudit(draft, actor.id, 'PRODUTO_ATUALIZADO', product.id, product.titulo);
+      return { ...product };
+    });
+  }
+
+  addProductVariant(actor: User, rawInput: unknown): ProductVariant {
+    const input = parseOrThrow(AddProductVariantSchema, rawInput);
+    assertPermission(actor, 'MANAGE_STORE_CATALOG');
+    const nowIso = this.clock.now().toISOString();
+
+    return this.repo.transact((draft) => {
+      const product = draft.products.find((p) => p.id === input.produtoId);
+      if (!product) {
+        throw new DomainError('NOT_FOUND', 'Peça não encontrada.');
+      }
+      assertStoreAccess(actor, draft.storeMembers, product.lojaId);
+
+      const existingCount = draft.variants.filter((v) => v.produtoId === product.id).length;
+      const variant: ProductVariant = {
+        id: this.ids.next('var'),
+        produtoId: product.id,
+        sku: `${slugify(product.titulo).slice(0, 6).toUpperCase()}-${input.tamanhoOuNumeracao.toUpperCase()}-${existingCount + 1}`,
+        tamanhoOuNumeracao: input.tamanhoOuNumeracao,
+        cor: input.cor,
+        estampa: input.estampa,
+        estoqueDisponivel: input.estoqueDisponivel,
+        estoqueReservado: 0,
+        version: 1,
+      };
+      draft.variants.push(variant);
+
+      if (variant.estoqueDisponivel > 0) {
+        draft.stockMovements.unshift({
+          id: this.ids.next('mov'),
+          variacaoId: variant.id,
+          deltaDisponivel: variant.estoqueDisponivel,
+          deltaReservado: 0,
+          motivo: 'CADASTRO_INICIAL',
+          atorUsuarioId: actor.id,
+          referenciaId: product.id,
+          criadoEm: nowIso,
+        });
+      }
+
+      return { ...variant };
+    });
+  }
+
   submitStoreApplication(rawInput: unknown): Store {
     const input = parseOrThrow(StoreApplicationSchema, rawInput);
     const now = this.clock.now();
@@ -947,6 +1338,8 @@ export class EamodaApplication {
         usuarioGestorId: userId,
         slug: uniqueSlug,
         nomeFantasia: input.nomeFantasia,
+        razaoSocial: input.razaoSocial,
+        cnpjOuCpf: input.cnpjOuCpf,
         categoriaPrincipal: input.categoriaPrincipal,
         endereco: input.endereco,
         bairro: input.bairro,
@@ -979,6 +1372,14 @@ export class EamodaApplication {
       draft.stores.unshift(store);
       draft.storeMembers.push(member);
       draft.subscriptions.push(sub);
+      draft.lgpdConsents.unshift({
+        id: this.ids.next('lgpd'),
+        usuarioId: userId,
+        identificador: input.cnpjOuCpf,
+        tipo: 'LOJA',
+        versaoTermos: TERMS_VERSION,
+        aceitoEm: nowIso,
+      });
 
       return { ...store };
     });
@@ -1008,6 +1409,9 @@ export class EamodaApplication {
         telefoneWhatsapp: input.telefoneWhatsapp,
         veiculoModelo: input.veiculoModelo,
         placaOuIdentificacao: input.placaOuIdentificacao,
+        cnhNumero: input.cnhNumero,
+        crlvIdentificacao: input.crlvIdentificacao,
+        meiCnpj: input.meiCnpj?.trim() || undefined,
         chavePix: input.chavePix,
         statusAprovacao: 'PENDENTE',
         disponivelOnline: false,
@@ -1016,6 +1420,14 @@ export class EamodaApplication {
 
       draft.users.push(user);
       draft.mototaxis.unshift(mototaxi);
+      draft.lgpdConsents.unshift({
+        id: this.ids.next('lgpd'),
+        usuarioId: userId,
+        identificador: input.cnhNumero,
+        tipo: 'MOTOTAXI',
+        versaoTermos: TERMS_VERSION,
+        aceitoEm: nowIso,
+      });
 
       return { ...mototaxi };
     });
@@ -1057,6 +1469,7 @@ export class EamodaApplication {
         }
       }
 
+      this.recordAudit(draft, actor.id, `LOJA_${nextStatus}`, store.id, store.nomeFantasia);
       return { ...store };
     });
   }
@@ -1092,6 +1505,7 @@ export class EamodaApplication {
               : 'PENDENTE';
       }
 
+      this.recordAudit(draft, actor.id, `MOTOTAXI_${nextStatus}`, mototaxi.id, mototaxi.nomeExibicao);
       return { ...mototaxi };
     });
   }
@@ -1119,7 +1533,6 @@ export class EamodaApplication {
           .map((m) => m.ordem);
         const maxOrder = existingOrders.length > 0 ? Math.max(...existingOrders) : 0;
 
-        // Place new official EAREC media at front when promoting to CURADORIA_EAREC
         if (input.nextStatus === 'CURADORIA_EAREC' && tipo === 'FOTO') {
           for (const m of draft.media) {
             if (m.produtoId === product.id) {
@@ -1156,6 +1569,7 @@ export class EamodaApplication {
         }
       }
 
+      this.recordAudit(draft, actor.id, `CURADORIA_${input.nextStatus}`, product.id, product.titulo);
       return { ...product };
     });
   }
@@ -1171,6 +1585,7 @@ export class EamodaApplication {
         ...input,
         atualizadoEm: nowIso,
       };
+      this.recordAudit(draft, actor.id, 'CONFIG_ATUALIZADA', '1', undefined, nowIso);
       return { ...draft.config };
     });
   }
@@ -1295,6 +1710,33 @@ export class EamodaApplication {
         user.statusConta = member.ativo ? 'ATIVO' : 'SUSPENSO';
       }
       return { ...member };
+    });
+  }
+
+  requestLgpdDataDeletion(actor: User): { anonymizedAt: string } {
+    const nowIso = this.clock.now().toISOString();
+
+    return this.repo.transact((draft) => {
+      const user = draft.users.find((u) => u.id === actor.id);
+      if (!user) {
+        throw new DomainError('NOT_FOUND', 'Usuário não encontrado.');
+      }
+      const oldPhone = normalizeWhatsAppDigits(user.telefoneWhatsapp);
+      user.nome = 'Titular Anonimizado (LGPD)';
+      user.telefoneWhatsapp = '00000000000';
+      user.email = undefined;
+      user.statusConta = 'SUSPENSO';
+
+      for (const order of draft.orders) {
+        if (normalizeWhatsAppDigits(order.clienteWhatsapp) === oldPhone) {
+          order.clienteNome = 'Cliente Anonimizado';
+          order.clienteWhatsapp = '00000000000';
+          order.enderecoEntrega = undefined;
+        }
+      }
+
+      this.recordAudit(draft, actor.id, 'LGPD_ANONIMIZACAO', actor.id, undefined, nowIso);
+      return { anonymizedAt: nowIso };
     });
   }
 

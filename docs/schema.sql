@@ -1,16 +1,40 @@
 -- ============================================================================
--- EAMODA — Schema Canônico PostgreSQL / Supabase (Goianinha/RN)
--- Alinhado ao SRS EAMODA + extensões transacionais (concorrência & auditoria)
+-- EAMODA — Schema Canônico PostgreSQL / Neon (Goianinha/RN)
+-- Compatível 100% com Neon Serverless PostgreSQL (sem extensões proprietárias)
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
+-- 0. STORE TRANSACIONAL ATÔMICO DO MVP + IDEMPOTÊNCIA + AUDITORIA
+CREATE TABLE IF NOT EXISTS eamoda_state_store (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  version BIGINT NOT NULL DEFAULT 1,
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS eamoda_idempotency_keys (
+  key TEXT PRIMARY KEY,
+  response JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS eamoda_audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  actor_id TEXT,
+  action TEXT NOT NULL,
+  target_id TEXT,
+  metadata JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- 1. USUÁRIOS & RBAC
-CREATE TABLE usuarios (
+CREATE TABLE IF NOT EXISTS usuarios (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  auth_uid UUID UNIQUE,
   nome TEXT NOT NULL,
   telefone_whatsapp TEXT NOT NULL,
+  email TEXT,
+  password_hash TEXT,
   perfil TEXT NOT NULL CHECK (perfil IN (
     'CLIENTE',
     'LOJISTA_GESTOR',
@@ -23,7 +47,7 @@ CREATE TABLE usuarios (
 );
 
 -- 2. PLANOS COMERCIAIS & CONFIGURAÇÃO GLOBAL (RN-03, RN-06, RF-17)
-CREATE TABLE planos_comerciais (
+CREATE TABLE IF NOT EXISTS planos_comerciais (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   nome TEXT NOT NULL,
   descricao TEXT NOT NULL DEFAULT '',
@@ -35,7 +59,7 @@ CREATE TABLE planos_comerciais (
   criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE configuracoes_plataforma (
+CREATE TABLE IF NOT EXISTS configuracoes_plataforma (
   id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   frete_dentro_centavos INTEGER NOT NULL DEFAULT 700 CHECK (frete_dentro_centavos >= 0),
   frete_viaduto_centavos INTEGER NOT NULL DEFAULT 1400 CHECK (frete_viaduto_centavos >= 0),
@@ -44,12 +68,14 @@ CREATE TABLE configuracoes_plataforma (
   atualizado_em TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 3. LOJAS PARCEIRAS & EQUIPE
-CREATE TABLE lojas (
+-- 3. LOJAS PARCEIRAS & EQUIPE (Decreto 7.962/2013: Razão Social + CNPJ/CPF)
+CREATE TABLE IF NOT EXISTS lojas (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   usuario_gestor_id UUID NOT NULL REFERENCES usuarios(id),
   slug TEXT NOT NULL UNIQUE,
   nome_fantasia TEXT NOT NULL,
+  razao_social TEXT NOT NULL,
+  cnpj_ou_cpf TEXT NOT NULL,
   categoria_principal TEXT NOT NULL,
   endereco TEXT NOT NULL,
   bairro TEXT NOT NULL,
@@ -64,9 +90,9 @@ CREATE TABLE lojas (
   criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX idx_lojas_status ON lojas (status_aprovacao);
+CREATE INDEX IF NOT EXISTS idx_lojas_status ON lojas (status_aprovacao);
 
-CREATE TABLE membros_loja (
+CREATE TABLE IF NOT EXISTS membros_loja (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   loja_id UUID NOT NULL REFERENCES lojas(id) ON DELETE CASCADE,
   usuario_id UUID NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
@@ -76,7 +102,7 @@ CREATE TABLE membros_loja (
   UNIQUE (loja_id, usuario_id)
 );
 
-CREATE TABLE assinaturas_loja (
+CREATE TABLE IF NOT EXISTS assinaturas_loja (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   loja_id UUID NOT NULL UNIQUE REFERENCES lojas(id) ON DELETE CASCADE,
   plano_id UUID NOT NULL REFERENCES planos_comerciais(id),
@@ -87,7 +113,7 @@ CREATE TABLE assinaturas_loja (
 );
 
 -- 4. CATÁLOGO MULTIMARCAS, GRADE E CURADORIA DE MÍDIA (RN-02, RN-05)
-CREATE TABLE produtos (
+CREATE TABLE IF NOT EXISTS produtos (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   loja_id UUID NOT NULL REFERENCES lojas(id) ON DELETE CASCADE,
   categoria TEXT NOT NULL,
@@ -102,9 +128,9 @@ CREATE TABLE produtos (
   criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX idx_produtos_loja_status ON produtos (loja_id, status_midia, ativo);
+CREATE INDEX IF NOT EXISTS idx_produtos_loja_status ON produtos (loja_id, status_midia, ativo);
 
-CREATE TABLE variacoes_produto (
+CREATE TABLE IF NOT EXISTS variacoes_produto (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   produto_id UUID NOT NULL REFERENCES produtos(id) ON DELETE CASCADE,
   sku TEXT NOT NULL,
@@ -116,9 +142,9 @@ CREATE TABLE variacoes_produto (
   version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
 );
 
-CREATE INDEX idx_variacoes_produto_id ON variacoes_produto (produto_id);
+CREATE INDEX IF NOT EXISTS idx_variacoes_produto_id ON variacoes_produto (produto_id);
 
-CREATE TABLE midias_produto (
+CREATE TABLE IF NOT EXISTS midias_produto (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   produto_id UUID NOT NULL REFERENCES produtos(id) ON DELETE CASCADE,
   tipo TEXT NOT NULL CHECK (tipo IN ('FOTO', 'VIDEO')),
@@ -129,9 +155,11 @@ CREATE TABLE midias_produto (
 );
 
 -- 5. RESERVAS TEMPORÁRIAS & LEDGER DE ESTOQUE (RN-04, RNF-03)
-CREATE TABLE pedidos (
+CREATE TABLE IF NOT EXISTS pedidos (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   codigo TEXT NOT NULL UNIQUE,
+  tracking_token TEXT NOT NULL UNIQUE,
+  delivery_pin TEXT,
   loja_id UUID NOT NULL REFERENCES lojas(id),
   cliente_nome TEXT NOT NULL,
   cliente_whatsapp TEXT NOT NULL,
@@ -155,13 +183,15 @@ CREATE TABLE pedidos (
     'EXPIRADO',
     'CANCELADO'
   )),
+  aceite_termos_em TIMESTAMPTZ,
+  idempotency_key TEXT UNIQUE,
   version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
   criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX idx_pedidos_loja_status ON pedidos (loja_id, status_pedido, criado_em DESC);
+CREATE INDEX IF NOT EXISTS idx_pedidos_loja_status ON pedidos (loja_id, status_pedido, criado_em DESC);
 
-CREATE TABLE itens_pedido (
+CREATE TABLE IF NOT EXISTS itens_pedido (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   pedido_id UUID NOT NULL REFERENCES pedidos(id) ON DELETE CASCADE,
   produto_id UUID NOT NULL REFERENCES produtos(id),
@@ -172,7 +202,7 @@ CREATE TABLE itens_pedido (
   preco_unitario_centavos INTEGER NOT NULL CHECK (preco_unitario_centavos > 0)
 );
 
-CREATE TABLE reservas_estoque (
+CREATE TABLE IF NOT EXISTS reservas_estoque (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   loja_id UUID NOT NULL REFERENCES lojas(id),
   variacao_id UUID NOT NULL REFERENCES variacoes_produto(id),
@@ -185,9 +215,9 @@ CREATE TABLE reservas_estoque (
   criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX idx_reservas_ativas_expira ON reservas_estoque (status, expira_em) WHERE status = 'ATIVA';
+CREATE INDEX IF NOT EXISTS idx_reservas_ativas_expira ON reservas_estoque (status, expira_em) WHERE status = 'ATIVA';
 
-CREATE TABLE movimentacoes_estoque (
+CREATE TABLE IF NOT EXISTS movimentacoes_estoque (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   variacao_id UUID NOT NULL REFERENCES variacoes_produto(id),
   delta_disponivel INTEGER NOT NULL,
@@ -199,13 +229,16 @@ CREATE TABLE movimentacoes_estoque (
 );
 
 -- 6. MOTOTÁXIS & CORRIDAS ATÔMICAS (RF-11..14, RNF-03)
-CREATE TABLE mototaxis (
+CREATE TABLE IF NOT EXISTS mototaxis (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   usuario_id UUID NOT NULL UNIQUE REFERENCES usuarios(id),
   nome_exibicao TEXT NOT NULL,
   telefone_whatsapp TEXT NOT NULL,
   veiculo_modelo TEXT NOT NULL,
   placa_ou_identificacao TEXT NOT NULL,
+  cnh_numero TEXT NOT NULL,
+  crlv_identificacao TEXT NOT NULL,
+  mei_cnpj TEXT,
   chave_pix TEXT NOT NULL,
   status_aprovacao TEXT NOT NULL DEFAULT 'PENDENTE' CHECK (status_aprovacao IN (
     'PENDENTE', 'APROVADO', 'AJUSTE_SOLICITADO', 'RECUSADO', 'SUSPENSO'
@@ -215,7 +248,7 @@ CREATE TABLE mototaxis (
   criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE corridas_entrega (
+CREATE TABLE IF NOT EXISTS corridas_entrega (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   pedido_id UUID NOT NULL UNIQUE REFERENCES pedidos(id),
   loja_id UUID NOT NULL REFERENCES lojas(id),
@@ -234,35 +267,42 @@ CREATE TABLE corridas_entrega (
   entregue_em TIMESTAMPTZ
 );
 
-CREATE INDEX idx_corridas_disponiveis ON corridas_entrega (status_corrida, solicitada_em) WHERE status_corrida = 'SOLICITADA';
+CREATE INDEX IF NOT EXISTS idx_corridas_disponiveis ON corridas_entrega (status_corrida, solicitada_em) WHERE status_corrida = 'SOLICITADA';
 
--- ============================================================================
--- ROW LEVEL SECURITY (RLS) BASELINE PARA SUPABASE
--- ============================================================================
-ALTER TABLE lojas ENABLE ROW LEVEL SECURITY;
-ALTER TABLE produtos ENABLE ROW LEVEL SECURITY;
-ALTER TABLE variacoes_produto ENABLE ROW LEVEL SECURITY;
-ALTER TABLE pedidos ENABLE ROW LEVEL SECURITY;
-ALTER TABLE corridas_entrega ENABLE ROW LEVEL SECURITY;
+-- 7. TRANSAÇÕES FINANCEIRAS (SPLIT), REPASSES E LGPD
+CREATE TABLE IF NOT EXISTS transacoes_pagamento (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  pedido_id UUID NOT NULL REFERENCES pedidos(id) ON DELETE CASCADE,
+  loja_id UUID NOT NULL REFERENCES lojas(id),
+  gateway TEXT NOT NULL CHECK (gateway IN ('SANDBOX', 'ASAAS')),
+  external_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDENTE', 'PAGO', 'ESTORNADO', 'FALHOU')),
+  valor_total_centavos INTEGER NOT NULL CHECK (valor_total_centavos >= 0),
+  split_loja_centavos INTEGER NOT NULL CHECK (split_loja_centavos >= 0),
+  split_frete_centavos INTEGER NOT NULL CHECK (split_frete_centavos >= 0),
+  idempotency_key TEXT NOT NULL UNIQUE,
+  criado_em TIMESTAMPTZ NOT NULL DEFAULT now(),
+  pago_em TIMESTAMPTZ
+);
 
--- Exemplo de política otimizada para vitrine pública
-CREATE POLICY "vitrine_publica_lojas" ON lojas
-  FOR SELECT USING (status_aprovacao = 'APROVADO');
+CREATE TABLE IF NOT EXISTS repasses_mototaxi (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  corrida_id UUID NOT NULL UNIQUE REFERENCES corridas_entrega(id),
+  pedido_id UUID NOT NULL REFERENCES pedidos(id),
+  mototaxi_id UUID NOT NULL REFERENCES mototaxis(id),
+  valor_centavos INTEGER NOT NULL CHECK (valor_centavos >= 0),
+  chave_pix_snapshot TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDENTE', 'PAGO')),
+  comprovante_ref TEXT,
+  criado_em TIMESTAMPTZ NOT NULL DEFAULT now(),
+  pago_em TIMESTAMPTZ
+);
 
-CREATE POLICY "vitrine_publica_produtos" ON produtos
-  FOR SELECT USING (
-    ativo = true
-    AND status_midia IN ('CURADORIA_EAREC', 'PREVIA_LOJISTA', 'EM_PRODUCAO_EAREC')
-  );
-
--- Exemplo de política de isolamento multi-tenant para pedidos da loja
-CREATE POLICY "loja_le_proprios_pedidos" ON pedidos
-  FOR SELECT USING (
-    EXISTS (
-      SELECT 1 FROM membros_loja m
-      JOIN usuarios u ON u.id = m.usuario_id
-      WHERE m.loja_id = pedidos.loja_id
-        AND m.ativo = true
-        AND u.auth_uid = (SELECT auth.uid())
-    )
-  );
+CREATE TABLE IF NOT EXISTS aceites_lgpd (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
+  identificador TEXT NOT NULL,
+  tipo TEXT NOT NULL CHECK (tipo IN ('CHECKOUT', 'LOJA', 'MOTOTAXI')),
+  versao_termos TEXT NOT NULL,
+  aceito_em TIMESTAMPTZ NOT NULL DEFAULT now()
+);

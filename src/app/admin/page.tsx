@@ -19,8 +19,8 @@ import { formatBRL } from '@/domain/value-objects/money';
 import type { MediaType } from '@/domain/entities/types';
 
 export default function AdminEarecPage() {
-  const { state, app, activeUser, notify, runAction } = useEamoda();
-  const [tab, setTab] = useState<'APROVACOES' | 'CURADORIA' | 'PLANOS' | 'CONFIG'>('APROVACOES');
+  const { state, activeUser, storageMode, dispatchAction, uploadMedia } = useEamoda();
+  const [tab, setTab] = useState<'APROVACOES' | 'CURADORIA' | 'PLANOS' | 'FINANCEIRO' | 'CONFIG'>('APROVACOES');
 
   const [curationMediaUrl, setCurationMediaUrl] = useState<Record<string, string>>({});
   const [curationMediaType, setCurationMediaType] = useState<Record<string, MediaType>>({});
@@ -44,11 +44,11 @@ export default function AdminEarecPage() {
   const [planQuota, setPlanQuota] = useState('12');
   const [planHighlight, setPlanHighlight] = useState(true);
 
-  if (activeUser.perfil !== 'ADMIN_EAREC') {
+  if (activeUser?.perfil !== 'ADMIN_EAREC') {
     return (
       <RbacNotice
         title="Gestão administrativa"
-        description="Área restrita à equipe gestora para aprovar lojas e mototáxis, publicar mídia curada e configurar regras globais."
+        description="Área restrita à equipe gestora para aprovar lojas e mototáxis, publicar mídia curada, conciliar repasses e configurar regras globais."
         suggestedUserId="usr_admin_earec"
         suggestedLabel="Gestão"
       />
@@ -61,54 +61,50 @@ export default function AdminEarecPage() {
     (p) => p.statusMidia !== 'CURADORIA_EAREC'
   );
 
-  const handleUploadOfficialMedia = (
+  const handleUploadOfficialMedia = async (
     productId: string,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const isVideo = file.type.startsWith('video/');
-    const url = URL.createObjectURL(file);
-    setCurationMediaType((prev) => ({ ...prev, [productId]: isVideo ? 'VIDEO' : 'FOTO' }));
-    setCurationMediaUrl((prev) => ({ ...prev, [productId]: url }));
-    notify({
-      tone: 'info',
-      title: 'Mídia oficial anexada',
-      description: 'Clique em "Publicar como Curadoria" para atualizar a vitrine.',
-    });
+    const uploaded = await uploadMedia(file);
+    if (uploaded) {
+      setCurationMediaType((prev) => ({ ...prev, [productId]: uploaded.tipo }));
+      setCurationMediaUrl((prev) => ({ ...prev, [productId]: uploaded.url }));
+    }
   };
 
-  const handleSaveConfig = (e: React.FormEvent) => {
+  const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     const dentroCent = Math.round(Number(freteDentro.replace(',', '.')) * 100);
     const viadutoCent = Math.round(Number(freteViaduto.replace(',', '.')) * 100);
     const ttl = Number(ttlMinutos);
 
-    runAction(
-      () =>
-        app.updatePlatformConfig(activeUser, {
-          freteDentroCentavos: dentroCent,
-          freteViadutoCentavos: viadutoCent,
-          reservaTtlMinutos: ttl,
-          permitirPublicacaoPreviaImediata: allowPreview,
-        }),
+    await dispatchAction(
+      'updatePlatformConfig',
+      {
+        freteDentroCentavos: dentroCent,
+        freteViadutoCentavos: viadutoCent,
+        reservaTtlMinutos: ttl,
+        permitirPublicacaoPreviaImediata: allowPreview,
+      },
       'Parâmetros globais atualizados.'
     );
   };
 
-  const handleCreatePlan = (e: React.FormEvent) => {
+  const handleCreatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = runAction(
-      () =>
-        app.upsertCommercialPlan(activeUser, {
-          nome: planName,
-          descricao: planDesc,
-          mensalidadeCentavos: Math.round(Number(planMonthly.replace(',', '.')) * 100),
-          taxaAdesaoCentavos: Math.round(Number(planFee.replace(',', '.')) * 100),
-          cotaProducoesEarecMes: Number(planQuota) || 0,
-          destaqueVitrine: planHighlight,
-          ativo: true,
-        }),
+    const res = await dispatchAction(
+      'upsertCommercialPlan',
+      {
+        nome: planName,
+        descricao: planDesc,
+        mensalidadeCentavos: Math.round(Number(planMonthly.replace(',', '.')) * 100),
+        taxaAdesaoCentavos: Math.round(Number(planFee.replace(',', '.')) * 100),
+        cotaProducoesEarecMes: Number(planQuota) || 0,
+        destaqueVitrine: planHighlight,
+        ativo: true,
+      },
       'Plano comercial cadastrado.'
     );
     if (res) {
@@ -119,11 +115,16 @@ export default function AdminEarecPage() {
 
   return (
     <div className="space-y-10">
-      <div className="space-y-1 border-b border-line pb-5">
-        <Kicker>Gestão interna</Kicker>
-        <h1 className="font-serif text-3xl font-normal text-ivory md:text-4xl">
-          Curadoria EAREC
-        </h1>
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-line pb-5">
+        <div className="space-y-1">
+          <Kicker>Gestão interna</Kicker>
+          <h1 className="font-serif text-3xl font-normal text-ivory md:text-4xl">
+            Curadoria EAREC
+          </h1>
+        </div>
+        <StatusText tone={storageMode === 'neon' ? 'emerald' : 'amber'}>
+          {storageMode === 'neon' ? 'Neon PostgreSQL conectado' : 'Memória local (sem DATABASE_URL)'}
+        </StatusText>
       </div>
 
       {/* KPI Strip with vertical hairlines */}
@@ -168,6 +169,7 @@ export default function AdminEarecPage() {
           { value: 'APROVACOES' as const, label: 'Aprovações' },
           { value: 'CURADORIA' as const, label: `Curadoria (${curationQueue.length})` },
           { value: 'PLANOS' as const, label: 'Planos' },
+          { value: 'FINANCEIRO' as const, label: 'Repasses & Auditoria' },
           { value: 'CONFIG' as const, label: 'Parâmetros' },
         ]}
         value={tab}
@@ -189,6 +191,9 @@ export default function AdminEarecPage() {
                         <p className="text-sm font-medium text-ivory">
                           {store.nomeFantasia}
                         </p>
+                        <p className="mt-0.5 text-[12px] text-muted tabular-nums">
+                          {store.razaoSocial} · {store.cnpjOuCpf}
+                        </p>
                         <p className="mt-0.5 text-[12px] text-muted">
                           {store.endereco}, {store.bairro} · {store.referenciaViaduto}
                         </p>
@@ -204,9 +209,9 @@ export default function AdminEarecPage() {
                         <Button
                           variant="primary"
                           onClick={() =>
-                            runAction(
-                              () =>
-                                app.reviewStoreApproval(activeUser, store.id, 'APROVADO'),
+                            void dispatchAction(
+                              'reviewStoreApproval',
+                              { storeId: store.id, nextStatus: 'APROVADO' },
                               `Loja "${store.nomeFantasia}" aprovada e ativa.`
                             )
                           }
@@ -219,14 +224,13 @@ export default function AdminEarecPage() {
                           <Button
                             variant="secondary"
                             onClick={() =>
-                              runAction(
-                                () =>
-                                  app.reviewStoreApproval(
-                                    activeUser,
-                                    store.id,
-                                    'AJUSTE_SOLICITADO',
-                                    'Enviar comprovante de endereço e telefone atualizado.'
-                                  ),
+                              void dispatchAction(
+                                'reviewStoreApproval',
+                                {
+                                  storeId: store.id,
+                                  nextStatus: 'AJUSTE_SOLICITADO',
+                                  motivo: 'Enviar comprovante de endereço e telefone atualizado.',
+                                },
                                 'Solicitação de ajuste enviada ao lojista.'
                               )
                             }
@@ -236,14 +240,13 @@ export default function AdminEarecPage() {
                           <Button
                             variant="ghost"
                             onClick={() =>
-                              runAction(
-                                () =>
-                                  app.reviewStoreApproval(
-                                    activeUser,
-                                    store.id,
-                                    'RECUSADO',
-                                    'Fora do polo comercial atendido no momento.'
-                                  ),
+                              void dispatchAction(
+                                'reviewStoreApproval',
+                                {
+                                  storeId: store.id,
+                                  nextStatus: 'RECUSADO',
+                                  motivo: 'Fora do polo comercial atendido no momento.',
+                                },
                                 'Cadastro recusado.'
                               )
                             }
@@ -256,14 +259,13 @@ export default function AdminEarecPage() {
                         <Button
                           variant="secondary"
                           onClick={() =>
-                            runAction(
-                              () =>
-                                app.reviewStoreApproval(
-                                  activeUser,
-                                  store.id,
-                                  'SUSPENSO',
-                                  'Suspensão administrativa temporária.'
-                                ),
+                            void dispatchAction(
+                              'reviewStoreApproval',
+                              {
+                                storeId: store.id,
+                                nextStatus: 'SUSPENSO',
+                                motivo: 'Suspensão administrativa temporária.',
+                              },
                               'Loja suspensa da vitrine.'
                             )
                           }
@@ -293,6 +295,9 @@ export default function AdminEarecPage() {
                         <p className="mt-0.5 text-[12px] text-muted">
                           {moto.veiculoModelo} · {moto.placaOuIdentificacao}
                         </p>
+                        <p className="mt-0.5 text-[12px] text-muted tabular-nums">
+                          CNH: {moto.cnhNumero} · CRLV: {moto.crlvIdentificacao}
+                        </p>
                         <p className="mt-0.5 text-[12px] text-muted">
                           Pix: {moto.chavePix} · WhatsApp: {moto.telefoneWhatsapp}
                         </p>
@@ -305,13 +310,9 @@ export default function AdminEarecPage() {
                         <Button
                           variant="primary"
                           onClick={() =>
-                            runAction(
-                              () =>
-                                app.reviewMototaxiApproval(
-                                  activeUser,
-                                  moto.id,
-                                  'APROVADO'
-                                ),
+                            void dispatchAction(
+                              'reviewMototaxiApproval',
+                              { mototaxiId: moto.id, nextStatus: 'APROVADO' },
                               `Mototáxi "${moto.nomeExibicao}" credenciado.`
                             )
                           }
@@ -323,14 +324,13 @@ export default function AdminEarecPage() {
                         <Button
                           variant="secondary"
                           onClick={() =>
-                            runAction(
-                              () =>
-                                app.reviewMototaxiApproval(
-                                  activeUser,
-                                  moto.id,
-                                  'SUSPENSO',
-                                  'Documentação em revisão.'
-                                ),
+                            void dispatchAction(
+                              'reviewMototaxiApproval',
+                              {
+                                mototaxiId: moto.id,
+                                nextStatus: 'SUSPENSO',
+                                motivo: 'Documentação em revisão.',
+                              },
                               'Mototáxi suspenso.'
                             )
                           }
@@ -368,7 +368,7 @@ export default function AdminEarecPage() {
                       src={
                         curationMediaUrl[product.id] ??
                         media?.url ??
-                        '/media/vestido-linho-champagne.jpg'
+                        '/media/vestido-linho-champagne.webp'
                       }
                       alt={product.titulo}
                       className="h-24 w-20 shrink-0 object-cover bg-surface"
@@ -400,7 +400,7 @@ export default function AdminEarecPage() {
                       <input
                         type="file"
                         accept="image/*,video/*"
-                        onChange={(e) => handleUploadOfficialMedia(product.id, e)}
+                        onChange={(e) => void handleUploadOfficialMedia(product.id, e)}
                         className="sr-only"
                       />
                     </label>
@@ -423,17 +423,17 @@ export default function AdminEarecPage() {
                       <Button
                         variant="primary"
                         onClick={() =>
-                          runAction(
-                            () =>
-                              app.curateProductMedia(activeUser, {
-                                produtoId: product.id,
-                                nextStatus: 'CURADORIA_EAREC',
-                                observacaoCuradoria:
-                                  curationNote[product.id] ||
-                                  'Validado e publicado como Curadoria.',
-                                novaMidiaUrl: curationMediaUrl[product.id],
-                                novaMidiaTipo: curationMediaType[product.id] ?? 'FOTO',
-                              }),
+                          void dispatchAction(
+                            'curateProductMedia',
+                            {
+                              produtoId: product.id,
+                              nextStatus: 'CURADORIA_EAREC',
+                              observacaoCuradoria:
+                                curationNote[product.id] ||
+                                'Validado e publicado como Curadoria.',
+                              novaMidiaUrl: curationMediaUrl[product.id],
+                              novaMidiaTipo: curationMediaType[product.id] ?? 'FOTO',
+                            },
                             `"${product.titulo}" publicado como Curadoria.`
                           )
                         }
@@ -447,15 +447,15 @@ export default function AdminEarecPage() {
                       <Button
                         variant="secondary"
                         onClick={() =>
-                          runAction(
-                            () =>
-                              app.curateProductMedia(activeUser, {
-                                produtoId: product.id,
-                                nextStatus: 'EM_PRODUCAO_EAREC',
-                                observacaoCuradoria:
-                                  curationNote[product.id] ||
-                                  'Agendado na pauta de captação audiovisual.',
-                              }),
+                          void dispatchAction(
+                            'curateProductMedia',
+                            {
+                              produtoId: product.id,
+                              nextStatus: 'EM_PRODUCAO_EAREC',
+                              observacaoCuradoria:
+                                curationNote[product.id] ||
+                                'Agendado na pauta de captação audiovisual.',
+                            },
                             'Peça movida para produção.'
                           )
                         }
@@ -517,13 +517,9 @@ export default function AdminEarecPage() {
                     <Select
                       value={store.planoId}
                       onChange={(e) =>
-                        runAction(
-                          () =>
-                            app.updateStoreSubscription(
-                              activeUser,
-                              store.id,
-                              e.target.value
-                            ),
+                        void dispatchAction(
+                          'updateStoreSubscription',
+                          { storeId: store.id, planoId: e.target.value },
                           `Plano da loja ${store.nomeFantasia} atualizado.`
                         )
                       }
@@ -612,7 +608,123 @@ export default function AdminEarecPage() {
         </div>
       )}
 
-      {/* TAB 4: PARÂMETROS GLOBAIS (RF-17) */}
+      {/* TAB 4: REPASSES, SPLIT & AUDITORIA */}
+      {tab === 'FINANCEIRO' && (
+        <div className="space-y-10">
+          <section className="space-y-4">
+            <SectionTitle
+              title="Repasses aos mototáxis"
+              meta={`${state.courierPayouts.length} registros`}
+            />
+            {state.courierPayouts.length === 0 ? (
+              <p className="text-sm text-muted">Nenhum repasse pendente ou pago.</p>
+            ) : (
+              <div className="divide-y divide-line border-b border-line">
+                {state.courierPayouts.map((p) => {
+                  const courier = state.mototaxis.find((m) => m.id === p.mototaxiId);
+                  return (
+                    <div
+                      key={p.id}
+                      className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div>
+                        <p className="text-sm font-medium text-ivory">
+                          {courier?.nomeExibicao ?? p.mototaxiId} ·{' '}
+                          <span className="tabular-nums">{formatBRL(p.valorCentavos)}</span>
+                        </p>
+                        <p className="text-[12px] text-muted">
+                          Pix: {p.chavePixSnapshot}
+                          {p.comprovanteRef ? ` · Comprovante: ${p.comprovanteRef}` : ''}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <StatusText tone={p.status === 'PAGO' ? 'emerald' : 'amber'}>
+                          {p.status}
+                        </StatusText>
+                        {p.status === 'PENDENTE' && (
+                          <Button
+                            variant="primary"
+                            onClick={() =>
+                              void dispatchAction(
+                                'markCourierPayoutPaid',
+                                { payoutId: p.id },
+                                'Repasse Pix marcado como pago.'
+                              )
+                            }
+                          >
+                            Marcar Pix pago
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="space-y-4">
+            <SectionTitle
+              title="Transações online (Split)"
+              meta={`${state.paymentTransactions.length} transações`}
+            />
+            {state.paymentTransactions.length === 0 ? (
+              <p className="text-sm text-muted">Nenhuma transação registrada.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-[12px]">
+                  <thead>
+                    <tr className="border-b border-line text-[11px] uppercase tracking-[0.14em] text-muted">
+                      <th className="py-2 pr-3 font-medium">Referência</th>
+                      <th className="py-2 pr-3 font-medium">Gateway</th>
+                      <th className="py-2 pr-3 text-right font-medium">Loja</th>
+                      <th className="py-2 pr-3 text-right font-medium">Frete</th>
+                      <th className="py-2 text-right font-medium">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {state.paymentTransactions.map((tx) => (
+                      <tr key={tx.id}>
+                        <td className="py-2.5 pr-3 text-ivory">{tx.externalId}</td>
+                        <td className="py-2.5 pr-3 text-muted">{tx.gateway}</td>
+                        <td className="py-2.5 pr-3 text-right text-ivory tabular-nums">
+                          {formatBRL(tx.splitLojaCentavos)}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right text-muted tabular-nums">
+                          {formatBRL(tx.splitFreteCentavos)}
+                        </td>
+                        <td className="py-2.5 text-right text-ivory">{tx.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <section className="space-y-4">
+            <SectionTitle
+              title="Log de auditoria"
+              meta={`${state.auditLogs.length} eventos`}
+            />
+            <div className="divide-y divide-line border-b border-line text-[12px]">
+              {state.auditLogs.slice(0, 15).map((log) => (
+                <div key={log.id} className="flex justify-between gap-4 py-2.5">
+                  <span className="text-ivory">
+                    {log.acao} {log.detalhes ? `— ${log.detalhes}` : ''}
+                  </span>
+                  <span className="shrink-0 text-muted tabular-nums">
+                    {log.atorUsuarioId}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 5: PARÂMETROS GLOBAIS (RF-17) */}
       {tab === 'CONFIG' && (
         <form
           onSubmit={handleSaveConfig}

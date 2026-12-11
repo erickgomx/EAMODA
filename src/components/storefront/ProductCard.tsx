@@ -34,7 +34,7 @@ export function ProductCard({ product, store, media, variants }: ProductCardProp
             src={
               cover.tipo === 'FOTO'
                 ? cover.url
-                : cover.posterUrl ?? '/media/vestido-linho-champagne.jpg'
+                : cover.posterUrl ?? '/media/vestido-linho-champagne.webp'
             }
             alt={product.titulo}
             loading="lazy"

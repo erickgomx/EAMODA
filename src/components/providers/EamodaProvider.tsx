@@ -9,12 +9,10 @@ import React, {
   useState,
 } from 'react';
 import type { CartItem, EamodaDatabase, User } from '@/domain/entities/types';
-import { DomainError } from '@/domain/errors/DomainError';
-import { getEamodaContainer } from '@/infrastructure/container';
-import type { EamodaApplication } from '@/application/use-cases/EamodaApplication';
+import { createGoianinhaSeed } from '@/infrastructure/seed/goianinhaSeed';
+import { projectStateForUser } from '@/application/policies/stateProjection';
 
 const CART_STORAGE_KEY = 'eamoda_cart_v1';
-const ACTIVE_USER_STORAGE_KEY = 'eamoda_active_user_v1';
 
 export interface ToastMessage {
   id: string;
@@ -25,27 +23,45 @@ export interface ToastMessage {
 
 interface EamodaContextValue {
   state: EamodaDatabase;
-  app: EamodaApplication;
-  activeUser: User;
+  activeUser: User | null;
   activeStoreId: string | null;
-  setActiveUserId: (userId: string) => void;
+  demoSwitcherEnabled: boolean;
+  storageMode: 'neon' | 'memory';
+  setActiveUserId: (userId: string) => Promise<void>;
+  logout: () => Promise<void>;
+  refreshState: () => Promise<void>;
+  dispatchAction: <T = unknown>(
+    action: string,
+    payload?: unknown,
+    successMessage?: string,
+    idempotencyKey?: string
+  ) => Promise<T | null>;
+  uploadMedia: (file: File) => Promise<{ tipo: 'FOTO' | 'VIDEO'; url: string } | null>;
   cart: CartItem[];
-  addToCart: (item: CartItem, replaceIfDifferentStore?: boolean) => { conflictStoreName?: string; ok: boolean };
+  addToCart: (
+    item: CartItem,
+    replaceIfDifferentStore?: boolean
+  ) => { conflictStoreName?: string; ok: boolean };
   updateCartQuantity: (variacaoId: string, quantidade: number) => void;
   clearCart: () => void;
   toasts: ToastMessage[];
   notify: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: (id: string) => void;
-  runAction: <T>(fn: () => T, successMessage?: string) => T | null;
-  resetDemoData: () => void;
+  resetDemoData: () => Promise<void>;
 }
 
 const EamodaContext = createContext<EamodaContextValue | null>(null);
 
+const INITIAL_SSR_SEED = createGoianinhaSeed();
+const INITIAL_SSR_PUBLIC_STATE = projectStateForUser(INITIAL_SSR_SEED, null);
+
 export function EamodaProvider({ children }: { children: React.ReactNode }) {
-  const { repo, app } = useMemo(() => getEamodaContainer(), []);
-  const [state, setState] = useState<EamodaDatabase>(() => repo.getState());
-  const [activeUserId, setActiveUserIdState] = useState<string>('usr_cliente_marina');
+  const [state, setState] = useState<EamodaDatabase>(INITIAL_SSR_PUBLIC_STATE);
+  const [activeUser, setActiveUser] = useState<User | null>(null);
+  const [demoSwitcherEnabled, setDemoSwitcherEnabled] = useState<boolean>(
+    process.env.NEXT_PUBLIC_ALLOW_DEMO_SWITCHER !== 'false'
+  );
+  const [storageMode, setStorageMode] = useState<'neon' | 'memory'>('memory');
   const [cart, setCart] = useState<CartItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -64,50 +80,177 @@ export function EamodaProvider({ children }: { children: React.ReactNode }) {
     [dismissToast]
   );
 
+  const refreshState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/eamoda/state', { cache: 'no-store' });
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        state: EamodaDatabase;
+        user: User | null;
+        storageMode: 'neon' | 'memory';
+        demoSwitcherEnabled: boolean;
+      };
+      setState(json.state);
+      setActiveUser(json.user);
+      setStorageMode(json.storageMode);
+      setDemoSwitcherEnabled(json.demoSwitcherEnabled);
+    } catch {
+      // Ignore transient network polling failure on 4G
+    }
+  }, []);
+
   useEffect(() => {
-    const unsubscribe = app.subscribe((next) => {
-      setState(next);
-    });
-
-    repo.hydrateBrowserStorage();
-    app.sweepExpiredReservations();
-
-    // Hydrate client-only UI preferences asynchronously after initial SSR-matched mount
-    const hydrationTimer = window.setTimeout(() => {
+    const initTimer = window.setTimeout(() => {
+      void refreshState();
       try {
-        const savedUser = window.localStorage.getItem(ACTIVE_USER_STORAGE_KEY);
-        if (savedUser) {
-          setActiveUserIdState(savedUser);
-        }
         const savedCart = window.localStorage.getItem(CART_STORAGE_KEY);
         if (savedCart) {
           const parsed = JSON.parse(savedCart) as CartItem[];
           if (Array.isArray(parsed)) setCart(parsed);
         }
       } catch {
-        // Ignore storage access errors
+        // Ignore storage errors
       }
     }, 0);
 
     const intervalId = window.setInterval(() => {
-      app.sweepExpiredReservations();
+      void refreshState();
     }, 15_000);
 
     return () => {
-      unsubscribe();
-      window.clearTimeout(hydrationTimer);
+      window.clearTimeout(initTimer);
       window.clearInterval(intervalId);
     };
-  }, [repo, app]);
+  }, [refreshState]);
 
-  const setActiveUserId = useCallback((userId: string) => {
-    setActiveUserIdState(userId);
+  const setActiveUserId = useCallback(
+    async (userId: string) => {
+      try {
+        const res = await fetch('/api/auth/demo-switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId }),
+        });
+        if (!res.ok) {
+          const json = (await res.json()) as { error?: string };
+          notify({
+            tone: 'error',
+            title: 'Alternância indisponível',
+            description: json.error ?? 'Faça login normalmente.',
+          });
+          return;
+        }
+        await refreshState();
+      } catch {
+        notify({
+          tone: 'error',
+          title: 'Erro de conexão',
+          description: 'Não foi possível alternar o perfil.',
+        });
+      }
+    },
+    [notify, refreshState]
+  );
+
+  const logout = useCallback(async () => {
     try {
-      window.localStorage.setItem(ACTIVE_USER_STORAGE_KEY, userId);
+      await fetch('/api/auth/logout', { method: 'POST' });
+      await refreshState();
+      notify({ tone: 'info', title: 'Sessão encerrada' });
     } catch {
       // Ignore
     }
-  }, []);
+  }, [notify, refreshState]);
+
+  const dispatchAction = useCallback(
+    async <T = unknown,>(
+      action: string,
+      payload?: unknown,
+      successMessage?: string,
+      idempotencyKey?: string
+    ): Promise<T | null> => {
+      try {
+        const res = await fetch('/api/eamoda/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, payload, idempotencyKey }),
+        });
+        const json = (await res.json()) as {
+          ok?: boolean;
+          result?: T;
+          state?: EamodaDatabase;
+          error?: string;
+          code?: string;
+        };
+
+        if (!res.ok || !json.ok) {
+          notify({
+            tone: 'error',
+            title:
+              json.code === 'RACE_CONFLICT'
+                ? 'Conflito de concorrência'
+                : json.code === 'FORBIDDEN'
+                  ? 'Acesso bloqueado (RBAC)'
+                  : 'Não foi possível concluir',
+            description: json.error ?? 'Verifique os dados e tente novamente.',
+          });
+          await refreshState();
+          return null;
+        }
+
+        if (json.state) {
+          setState(json.state);
+        }
+        if (successMessage) {
+          notify({ tone: 'success', title: successMessage });
+        }
+        return (json.result as T) ?? null;
+      } catch {
+        notify({
+          tone: 'error',
+          title: 'Erro de rede',
+          description: 'Verifique sua conexão móvel e tente novamente.',
+        });
+        return null;
+      }
+    },
+    [notify, refreshState]
+  );
+
+  const uploadMedia = useCallback(
+    async (file: File): Promise<{ tipo: 'FOTO' | 'VIDEO'; url: string } | null> => {
+      try {
+        const form = new FormData();
+        form.append('file', file);
+        const res = await fetch('/api/upload', {
+          method: 'POST',
+          body: form,
+        });
+        const json = (await res.json()) as {
+          ok?: boolean;
+          tipo?: 'FOTO' | 'VIDEO';
+          url?: string;
+          error?: string;
+        };
+        if (!res.ok || !json.ok || !json.url || !json.tipo) {
+          notify({
+            tone: 'error',
+            title: 'Falha no upload',
+            description: json.error ?? 'Arquivo rejeitado pelo servidor.',
+          });
+          return null;
+        }
+        return { tipo: json.tipo, url: json.url };
+      } catch {
+        notify({
+          tone: 'error',
+          title: 'Erro de conexão no upload',
+        });
+        return null;
+      }
+    },
+    [notify]
+  );
 
   const persistCart = useCallback((nextCart: CartItem[]) => {
     setCart(nextCart);
@@ -118,19 +261,13 @@ export function EamodaProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const activeUser = useMemo(() => {
-    return (
-      state.users.find((u) => u.id === activeUserId) ??
-      state.users[0]!
-    );
-  }, [state.users, activeUserId]);
-
   const activeStoreId = useMemo(() => {
+    if (!activeUser) return null;
     const member = state.storeMembers.find(
       (m) => m.usuarioId === activeUser.id && m.ativo
     );
     return member?.lojaId ?? null;
-  }, [state.storeMembers, activeUser.id]);
+  }, [state.storeMembers, activeUser]);
 
   const addToCart = useCallback(
     (item: CartItem, replaceIfDifferentStore = false) => {
@@ -208,55 +345,26 @@ export function EamodaProvider({ children }: { children: React.ReactNode }) {
     persistCart([]);
   }, [persistCart]);
 
-  const runAction = useCallback(
-    <T,>(fn: () => T, successMessage?: string): T | null => {
-      try {
-        const result = fn();
-        if (successMessage) {
-          notify({ tone: 'success', title: successMessage });
-        }
-        return result;
-      } catch (err) {
-        if (err instanceof DomainError) {
-          notify({
-            tone: 'error',
-            title:
-              err.code === 'RACE_CONFLICT'
-                ? 'Conflito de concorrência'
-                : err.code === 'FORBIDDEN'
-                  ? 'Acesso bloqueado (RBAC)'
-                  : 'Não foi possível concluir',
-            description: err.message,
-          });
-        } else {
-          notify({
-            tone: 'error',
-            title: 'Erro inesperado',
-            description: err instanceof Error ? err.message : 'Tente novamente.',
-          });
-        }
-        return null;
-      }
-    },
-    [notify]
-  );
-
-  const resetDemoData = useCallback(() => {
-    app.resetSeed();
+  const resetDemoData = useCallback(async () => {
+    await dispatchAction(
+      'resetSeed',
+      {},
+      'Base de Goianinha restaurada no servidor.'
+    );
     persistCart([]);
-    notify({
-      tone: 'info',
-      title: 'Base Goianinha restaurada',
-      description: 'Dados iniciais de estoque, pedidos e corridas recarregados.',
-    });
-  }, [app, persistCart, notify]);
+  }, [dispatchAction, persistCart]);
 
   const value: EamodaContextValue = {
     state,
-    app,
     activeUser,
     activeStoreId,
+    demoSwitcherEnabled,
+    storageMode,
     setActiveUserId,
+    logout,
+    refreshState,
+    dispatchAction,
+    uploadMedia,
     cart,
     addToCart,
     updateCartQuantity,
@@ -264,7 +372,6 @@ export function EamodaProvider({ children }: { children: React.ReactNode }) {
     toasts,
     notify,
     dismissToast,
-    runAction,
     resetDemoData,
   };
 

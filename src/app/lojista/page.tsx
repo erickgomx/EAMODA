@@ -11,9 +11,11 @@ import {
   Kicker,
   Label,
   Segmented,
+  Select,
   StatusText,
 } from '@/components/ui/primitives';
 import { useCountdown } from '@/hooks/useCountdown';
+import { useOperationalAlerts } from '@/hooks/useOperationalAlerts';
 import type { StockReservation } from '@/domain/entities/types';
 import { formatViaductZoneLabel } from '@/domain/policies/freightPolicy';
 import { ORDER_STATUS_META } from '@/domain/state-machines/orderMachine';
@@ -66,15 +68,20 @@ function ReservationCard({
 }
 
 export default function LojistaBalcaoPage() {
-  const { state, app, activeUser, activeStoreId, runAction } = useEamoda();
+  const { state, activeUser, activeStoreId, dispatchAction } = useEamoda();
   const [tab, setTab] = useState<'ESTOQUE' | 'RESERVAS' | 'PEDIDOS'>('ESTOQUE');
   const [search, setSearch] = useState('');
   const [reserveModalVariantId, setReserveModalVariantId] = useState<string | null>(null);
   const [reserveCustomer, setReserveCustomer] = useState('');
   const [reserveQty, setReserveQty] = useState(1);
 
+  const [exchangeOpen, setExchangeOpen] = useState(false);
+  const [exchangeFromId, setExchangeFromId] = useState('');
+  const [exchangeToId, setExchangeToId] = useState('');
+  const [exchangeReason, setExchangeReason] = useState('');
+
   const isMerchantRole =
-    activeUser.perfil === 'LOJISTA_GESTOR' || activeUser.perfil === 'VENDEDOR_BALCAO';
+    activeUser?.perfil === 'LOJISTA_GESTOR' || activeUser?.perfil === 'VENDEDOR_BALCAO';
 
   const store = useMemo(
     () => (activeStoreId ? state.stores.find((s) => s.id === activeStoreId) : undefined),
@@ -86,23 +93,25 @@ export default function LojistaBalcaoPage() {
     [state.products, store]
   );
 
-  const storeVariants = useMemo(() => {
+  const allStoreVariants = useMemo(() => {
     const prodMap = new Map(storeProducts.map((p) => [p.id, p]));
-    const q = search.trim().toLowerCase();
-
     return state.variants
       .filter((v) => prodMap.has(v.produtoId))
-      .map((v) => ({ variant: v, product: prodMap.get(v.produtoId)! }))
-      .filter(({ variant, product }) => {
-        if (!q) return true;
-        return (
-          product.titulo.toLowerCase().includes(q) ||
-          variant.tamanhoOuNumeracao.toLowerCase().includes(q) ||
-          variant.cor.toLowerCase().includes(q) ||
-          variant.sku.toLowerCase().includes(q)
-        );
-      });
-  }, [state.variants, storeProducts, search]);
+      .map((v) => ({ variant: v, product: prodMap.get(v.produtoId)! }));
+  }, [state.variants, storeProducts]);
+
+  const storeVariants = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allStoreVariants.filter(({ variant, product }) => {
+      if (!q) return true;
+      return (
+        product.titulo.toLowerCase().includes(q) ||
+        variant.tamanhoOuNumeracao.toLowerCase().includes(q) ||
+        variant.cor.toLowerCase().includes(q) ||
+        variant.sku.toLowerCase().includes(q)
+      );
+    });
+  }, [allStoreVariants, search]);
 
   const activeReservations = useMemo(
     () =>
@@ -117,7 +126,12 @@ export default function LojistaBalcaoPage() {
     [state.orders, store]
   );
 
-  if (!isMerchantRole || !store) {
+  const { soundEnabled, toggleSound } = useOperationalAlerts(
+    storeOrders.length,
+    'pedidos_loja'
+  );
+
+  if (!isMerchantRole || !store || !activeUser) {
     return (
       <RbacNotice
         title="Painel da loja e balcão"
@@ -128,18 +142,18 @@ export default function LojistaBalcaoPage() {
     );
   }
 
-  const handleQuickReserveSubmit = (e: React.FormEvent) => {
+  const handleQuickReserveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reserveModalVariantId) return;
 
-    const created = runAction(
-      () =>
-        app.createReservation(activeUser, {
-          lojaId: store.id,
-          variacaoId: reserveModalVariantId,
-          quantidade: reserveQty,
-          clienteReferencia: reserveCustomer,
-        }),
+    const created = await dispatchAction(
+      'createReservation',
+      {
+        lojaId: store.id,
+        variacaoId: reserveModalVariantId,
+        quantidade: reserveQty,
+        clienteReferencia: reserveCustomer,
+      },
       'Reserva temporária criada. Item retirado da vitrine imediata.'
     );
 
@@ -148,6 +162,25 @@ export default function LojistaBalcaoPage() {
       setReserveCustomer('');
       setReserveQty(1);
       setTab('RESERVAS');
+    }
+  };
+
+  const handleExchangeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await dispatchAction(
+      'exchangeVariantStock',
+      {
+        lojaId: store.id,
+        fromVariantId: exchangeFromId,
+        toVariantId: exchangeToId,
+        quantidade: 1,
+        motivo: exchangeReason || 'Troca de tamanho no balcão',
+      },
+      'Troca de tamanho registrada no estoque.'
+    );
+    if (res) {
+      setExchangeOpen(false);
+      setExchangeReason('');
     }
   };
 
@@ -162,7 +195,16 @@ export default function LojistaBalcaoPage() {
             {store.nomeFantasia}
           </h1>
         </div>
-        <MerchantNav />
+        <div className="flex flex-col items-start gap-3 sm:items-end">
+          <button
+            type="button"
+            onClick={toggleSound}
+            className="text-[12px] text-muted underline decoration-line underline-offset-4 hover:text-ivory"
+          >
+            Alerta sonoro: {soundEnabled ? 'Ligado' : 'Silenciado'}
+          </button>
+          <MerchantNav />
+        </div>
       </div>
 
       <Segmented
@@ -178,20 +220,35 @@ export default function LojistaBalcaoPage() {
       {/* TAB 1: ESTOQUE RÁPIDO (+ / -) */}
       {tab === 'ESTOQUE' && (
         <section className="space-y-4">
-          <div className="relative max-w-md">
-            <Search
-              width={16}
-              height={16}
-              strokeWidth={1.3}
-              className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-muted"
-            />
-            <Input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar peça, tamanho, cor ou SKU..."
-              className="pl-10"
-            />
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="relative flex-1 sm:max-w-md">
+              <Search
+                width={16}
+                height={16}
+                strokeWidth={1.3}
+                className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-muted"
+              />
+              <Input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar peça, tamanho, cor ou SKU..."
+                className="pl-10"
+              />
+            </div>
+
+            {allStoreVariants.length >= 2 && (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setExchangeFromId(allStoreVariants[0]?.variant.id ?? '');
+                  setExchangeToId(allStoreVariants[1]?.variant.id ?? '');
+                  setExchangeOpen(true);
+                }}
+              >
+                Trocar tamanho / variação
+              </Button>
+            )}
           </div>
 
           <div className="divide-y divide-line border-y border-line">
@@ -215,13 +272,13 @@ export default function LojistaBalcaoPage() {
                       type="button"
                       disabled={variant.estoqueDisponivel <= 0}
                       onClick={() =>
-                        runAction(
-                          () =>
-                            app.adjustVariantStock(activeUser, {
-                              variacaoId: variant.id,
-                              delta: -1,
-                              expectedVersion: variant.version,
-                            }),
+                        void dispatchAction(
+                          'adjustVariantStock',
+                          {
+                            variacaoId: variant.id,
+                            delta: -1,
+                            expectedVersion: variant.version,
+                          },
                           `Baixa de 1 un. (${product.titulo} · ${variant.tamanhoOuNumeracao})`
                         )
                       }
@@ -245,13 +302,13 @@ export default function LojistaBalcaoPage() {
                     <button
                       type="button"
                       onClick={() =>
-                        runAction(
-                          () =>
-                            app.adjustVariantStock(activeUser, {
-                              variacaoId: variant.id,
-                              delta: 1,
-                              expectedVersion: variant.version,
-                            }),
+                        void dispatchAction(
+                          'adjustVariantStock',
+                          {
+                            variacaoId: variant.id,
+                            delta: 1,
+                            expectedVersion: variant.version,
+                          },
                           `Entrada de 1 un. (${product.titulo} · ${variant.tamanhoOuNumeracao})`
                         )
                       }
@@ -307,14 +364,16 @@ export default function LojistaBalcaoPage() {
                       variant ? `${variant.tamanhoOuNumeracao} · ${variant.cor}` : ''
                     }
                     onConvert={() =>
-                      runAction(
-                        () => app.convertReservationToSale(activeUser, res.id),
+                      void dispatchAction(
+                        'convertReservationToSale',
+                        { reservationId: res.id },
                         'Venda efetivada.'
                       )
                     }
                     onRelease={() =>
-                      runAction(
-                        () => app.releaseReservation(activeUser, res.id),
+                      void dispatchAction(
+                        'releaseReservation',
+                        { reservationId: res.id },
                         'Reserva liberada de volta para a vitrine.'
                       )
                     }
@@ -381,13 +440,9 @@ export default function LojistaBalcaoPage() {
                       <Button
                         variant="primary"
                         onClick={() =>
-                          runAction(
-                            () =>
-                              app.advanceOrderStatus(
-                                activeUser,
-                                order.id,
-                                'PAGO_EM_PREPARO'
-                              ),
+                          void dispatchAction(
+                            'advanceOrderStatus',
+                            { orderId: order.id, nextStatus: 'PAGO_EM_PREPARO' },
                             'Pagamento confirmado e pedido em preparo.'
                           )
                         }
@@ -397,8 +452,9 @@ export default function LojistaBalcaoPage() {
                       <Button
                         variant="secondary"
                         onClick={() =>
-                          runAction(
-                            () => app.advanceOrderStatus(activeUser, order.id, 'CANCELADO'),
+                          void dispatchAction(
+                            'advanceOrderStatus',
+                            { orderId: order.id, nextStatus: 'CANCELADO' },
                             'Pedido cancelado e peças devolvidas ao estoque.'
                           )
                         }
@@ -413,13 +469,9 @@ export default function LojistaBalcaoPage() {
                       <Button
                         variant="primary"
                         onClick={() =>
-                          runAction(
-                            () =>
-                              app.advanceOrderStatus(
-                                activeUser,
-                                order.id,
-                                'PRONTO_RETIRADA'
-                              ),
+                          void dispatchAction(
+                            'advanceOrderStatus',
+                            { orderId: order.id, nextStatus: 'PRONTO_RETIRADA' },
                             'Pedido marcado como pronto para retirada.'
                           )
                         }
@@ -432,8 +484,9 @@ export default function LojistaBalcaoPage() {
                     <Button
                       variant="primary"
                       onClick={() =>
-                        runAction(
-                          () => app.advanceOrderStatus(activeUser, order.id, 'CONCLUIDO'),
+                        void dispatchAction(
+                          'advanceOrderStatus',
+                          { orderId: order.id, nextStatus: 'CONCLUIDO' },
                           'Retirada concluída.'
                         )
                       }
@@ -448,8 +501,9 @@ export default function LojistaBalcaoPage() {
                       <Button
                         variant="accent"
                         onClick={() =>
-                          runAction(
-                            () => app.dispatchMototaxi(activeUser, order.id),
+                          void dispatchAction(
+                            'dispatchMototaxi',
+                            { orderId: order.id },
                             'Chamado enviado aos mototáxis online.'
                           )
                         }
@@ -519,6 +573,72 @@ export default function LojistaBalcaoPage() {
 
             <Button type="submit" variant="primary" size="lg" className="w-full">
               Confirmar reserva
+            </Button>
+          </form>
+        </div>
+      )}
+
+      {/* Atomic Size Exchange Modal */}
+      {exchangeOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 sm:items-center">
+          <form
+            onSubmit={handleExchangeSubmit}
+            className="w-full max-w-md space-y-5 border border-line bg-surface p-6"
+          >
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h2 className="font-serif text-xl font-normal text-ivory">
+                Troca de tamanho / variação
+              </h2>
+              <button
+                type="button"
+                onClick={() => setExchangeOpen(false)}
+                className="p-1 text-muted hover:text-ivory"
+                aria-label="Fechar"
+              >
+                <Xmark width={18} height={18} strokeWidth={1.3} />
+              </button>
+            </div>
+
+            <div>
+              <Label>Peça devolvida pelo cliente (+1 no estoque)</Label>
+              <Select
+                value={exchangeFromId}
+                onChange={(e) => setExchangeFromId(e.target.value)}
+              >
+                {allStoreVariants.map(({ variant, product }) => (
+                  <option key={variant.id} value={variant.id}>
+                    {product.titulo} — {variant.tamanhoOuNumeracao} · {variant.cor} (Disp.: {variant.estoqueDisponivel})
+                  </option>
+                ))}
+              </Select>
+            </div>
+
+            <div>
+              <Label>Peça entregue ao cliente (-1 do estoque)</Label>
+              <Select
+                value={exchangeToId}
+                onChange={(e) => setExchangeToId(e.target.value)}
+              >
+                {allStoreVariants.map(({ variant, product }) => (
+                  <option key={variant.id} value={variant.id}>
+                    {product.titulo} — {variant.tamanhoOuNumeracao} · {variant.cor} (Disp.: {variant.estoqueDisponivel})
+                  </option>
+                ))}
+              </Select>
+            </div>
+
+            <div>
+              <Label>Observação (opcional)</Label>
+              <Input
+                type="text"
+                value={exchangeReason}
+                onChange={(e) => setExchangeReason(e.target.value)}
+                placeholder="Ex.: Troca pedido EA-0102"
+              />
+            </div>
+
+            <Button type="submit" variant="primary" size="lg" className="w-full">
+              Registrar troca atômica
             </Button>
           </form>
         </div>
